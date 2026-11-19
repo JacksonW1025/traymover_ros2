@@ -13,7 +13,9 @@ ROS_LOG_DIR_DEFAULT="${TRAYMOVER_ROS_LOG_DIR:-/tmp/roslog}"
 
 DEFAULT_MAP_DIR="${WORKSPACE_DIR}/src/traymover_robot_nav2/map"
 FASTLIO_PCD_DIR="${TRAYMOVER_PCD_DIR:-${WORKSPACE_DIR}/src/traymover_robot_slam/FAST_LIO/PCD}"
-FASTLIO_ROSBAG_DIR="${WORKSPACE_DIR}/src/traymover_robot_slam/FAST_LIO/rosbag"
+FASTLIO_ROSBAG_MOUNT="/media/$(id -un)/Elements SE"
+FASTLIO_ROSBAG_DIR="${FASTLIO_ROSBAG_MOUNT}/rosbags"
+FASTLIO_LEGACY_ROSBAG_DIR="${WORKSPACE_DIR}/src/traymover_robot_slam/FAST_LIO/rosbag"
 FASTLIO_POS_LOG="${WORKSPACE_DIR}/src/traymover_robot_slam/FAST_LIO/Log/pos_log.txt"
 FASTLIO_FILTER_STAGING="${FASTLIO_PCD_DIR}/traymover_filtered.pcd"
 RECORD_RVIZ_CONFIG="${SCRIPT_DIR}/rviz/traymover_record_rgb_pointcloud.rviz"
@@ -208,11 +210,22 @@ signal_rosbag_recorders() {
     kill "-${signal}" "${pids[@]}" 2>/dev/null || true
 }
 
+fastlio_bag_directories() {
+    local -a roots=()
+    if mountpoint -q -- "${FASTLIO_ROSBAG_MOUNT}" && [ -d "${FASTLIO_ROSBAG_DIR}" ]; then
+        roots+=("${FASTLIO_ROSBAG_DIR}")
+    fi
+    if [ -d "${FASTLIO_LEGACY_ROSBAG_DIR}" ]; then
+        roots+=("${FASTLIO_LEGACY_ROSBAG_DIR}")
+    fi
+    [ "${#roots[@]}" -gt 0 ] || return 0
+    find "${roots[@]}" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null
+}
+
 reindex_missing_rosbag_metadata() {
     local quiet="${1:-false}"
     local bag_dir has_db
 
-    [ -d "${FASTLIO_ROSBAG_DIR}" ] || return 0
     [ -f "${ROS_DISTRO_SETUP}" ] || return 0
 
     while IFS= read -r -d '' bag_dir; do
@@ -231,7 +244,7 @@ reindex_missing_rosbag_metadata() {
             echo "[traymover] WARNING: ros2 bag reindex failed for ${bag_dir}"
             echo "[traymover]          See /tmp/traymover_rosbag_reindex.log"
         }
-    done < <(find "${FASTLIO_ROSBAG_DIR}" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+    done < <(fastlio_bag_directories)
 }
 
 rosbag_duration_ns() {
@@ -486,19 +499,14 @@ action_replay_fastlio_bag() {
     # 用之前录的 rosbag 离线跑 FAST-LIO。关键点:fast_lio 和 bag 都走 sim_time
     # (bag play --clock 发布 /clock,fast_lio 用 use_sim_time:=true 订阅它),
     # 这样时间戳匹配、IMU 初始化不会因为 wall clock 差异失败。
-    if [ ! -d "${FASTLIO_ROSBAG_DIR}" ] || [ -z "$(ls -A "${FASTLIO_ROSBAG_DIR}" 2>/dev/null)" ]; then
-        echo "[traymover] No bags in ${FASTLIO_ROSBAG_DIR}. Record one with option 8 first."
-        return 1
-    fi
-
     # 列出候选,按修改时间排序,最新的在最上。
     local -a bags=()
     while IFS= read -r -d '' d; do
         bags+=("$d")
-    done < <(find "${FASTLIO_ROSBAG_DIR}" -mindepth 1 -maxdepth 1 -type d -print0 | xargs -0 -I{} stat --format='%Y %n' {} 2>/dev/null | sort -rn | cut -d' ' -f2- | tr '\n' '\0')
+    done < <(fastlio_bag_directories | xargs -0 -I{} stat --format='%Y %n' {} 2>/dev/null | sort -rn | cut -d' ' -f2- | tr '\n' '\0')
 
     if [ ${#bags[@]} -eq 0 ]; then
-        echo "[traymover] No bag directories found in ${FASTLIO_ROSBAG_DIR}."
+        echo "[traymover] No bags found. Mount Elements SE or record a bag with option 8."
         return 1
     fi
 
@@ -599,7 +607,14 @@ action_record_fastlio_bag() {
     # FAST-LIO replay 只依赖 /point_cloud_raw + /imu/data_raw；相机 topic
     # 不进入 FAST-LIO 本体,但保存在同一个 bag 里方便按时间对齐。
     # 启动 rosbag record,0 选项的 pkill -TERM 会让它干净地 flush metadata 再退出。
-    mkdir -p "${FASTLIO_ROSBAG_DIR}"
+    if ! mountpoint -q -- "${FASTLIO_ROSBAG_MOUNT}"; then
+        echo "[traymover] Mount Elements SE at ${FASTLIO_ROSBAG_MOUNT} before recording." >&2
+        return 1
+    fi
+    if ! mkdir -p -- "${FASTLIO_ROSBAG_DIR}" || [ ! -w "${FASTLIO_ROSBAG_DIR}" ]; then
+        echo "[traymover] Cannot write rosbag output to ${FASTLIO_ROSBAG_DIR}." >&2
+        return 1
+    fi
     local ts bag_path
     ts="$(date +%Y%m%d_%H%M%S)"
     bag_path="${FASTLIO_ROSBAG_DIR}/traymover_${ts}"
@@ -1738,7 +1753,7 @@ print_menu() {
   5) Show battery (requires chassis running)
   6) Start FAST-LIO (LiDAR-IMU odometry + RViz; no STM32 wheel odom)
   7) Save filtered FAST-LIO PCD map (requires option 6 or 9 running)
-  8) Record FAST-LIO + RealSense rosbag (sensors + bag; 0 stops and saves)
+  8) Record FAST-LIO + RealSense rosbag to Elements SE (0 stops and saves)
   9) Replay FAST-LIO rosbag offline (bag + fast_lio with sim_time)
  10) Start navigation (pick PCD -> regen 2D map -> chassis + lidar + Nav2 + RViz)
  11) Start teleop-only  (chassis serial + keyboard; no lidar / IMU / EKF)
