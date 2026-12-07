@@ -73,6 +73,46 @@ def test_ros_time_first_frame_gap_and_reset(ros, monkeypatch):
         node.destroy_node()
 
 
+@pytest.mark.parametrize(('owner_mode', 'second_mode'), [
+    ('stm32_feedback', 'stm32_feedback'),
+    ('none', 'stm32_velocity'),
+    ('stm32_velocity', 'none'),
+])
+def test_duplicate_chassis_does_not_disturb_serial_owner(ros, tmp_path, owner_mode, second_mode):
+    master, slave = pty.openpty()
+    device = os.ttyname(slave)
+    alias = tmp_path / 'stm32-by-id'
+    alias.symlink_to(device)
+
+    def start(port, mode):
+        return robot.TurnOnTraymoverRobot(parameter_overrides=[
+            Parameter('usart_port_name', value=str(port)),
+            Parameter('odom_source_mode', value=mode),
+        ])
+
+    owner = replacement = None
+    try:
+        owner = start(device, owner_mode)
+        assert owner.serial_port.is_open
+        os.write(master, feedback(400, 0))
+        assert select.select([owner.serial_port], [], [], 0.5)[0]
+        with pytest.raises(robot.SerialPortBusy, match='STM32 serial port is already in use'):
+            start(alias, second_mode)
+        assert owner.read_motor_feedback().linear_velocity_mps == pytest.approx(0.4)
+
+        owner.destroy_node()
+        owner = None
+        replacement = start(alias, second_mode)
+        assert replacement.serial_port.is_open
+    finally:
+        if owner is not None:
+            owner.destroy_node()
+        if replacement is not None:
+            replacement.destroy_node()
+        os.close(master)
+        os.close(slave)
+
+
 def test_real_pty_to_ros_odom_and_tf(ros):
     master, slave = pty.openpty()
     state = {'vx': 400, 'wz': 0, 'bad': False}
@@ -276,3 +316,73 @@ def test_waits_for_port_and_valid_feedback_again_after_reconnect(ros, tmp_path, 
         os.close(first_slave)
         os.close(second_master)
         os.close(second_slave)
+
+
+def test_imu_gyro_yaw_estimator_bias_deadband_and_timeout():
+    est = robot.ImuGyroYawEstimator(
+        yaw_sign=1, timeout_sec=0.25, deadband_radps=0.008, bias_samples=4)
+    assert est.consume_wz(1.0, wheel_stationary=True, cmd_stationary=True) is None
+
+    # Stationary warmup learns +0.020 rad/s bias and clamps output to zero.
+    for i in range(4):
+        t = 1.0 + i * 0.05
+        assert est.add_sample(0.020, t)
+        assert est.consume_wz(t, wheel_stationary=True, cmd_stationary=True) == 0.0
+    assert est.bias == pytest.approx(0.020)
+
+    # Turning averages multiple samples and subtracts bias without corrupting bias.
+    est.add_sample(0.160, 1.21)
+    est.add_sample(0.180, 1.23)
+    wz = est.consume_wz(1.25, wheel_stationary=False, cmd_stationary=False)
+    assert wz == pytest.approx(0.150)
+    assert est.bias == pytest.approx(0.020)
+
+    # Non-finite or absurd spikes are ignored.
+    assert not est.add_sample(float('nan'), 1.26)
+    assert not est.add_sample(50.0, 1.26)
+
+    # Timeout returns None so the driver falls back to STM32 feedback.
+    assert est.consume_wz(1.60, wheel_stationary=False, cmd_stationary=False) is None
+
+    # Negative sign flips gyro direction cleanly.
+    flipped = robot.ImuGyroYawEstimator(yaw_sign=-1, bias_samples=1)
+    flipped.add_sample(0.01, 2.0)
+    assert flipped.consume_wz(2.0, wheel_stationary=True, cmd_stationary=True) == 0.0
+    flipped.add_sample(0.21, 2.05)
+    assert flipped.consume_wz(2.05, wheel_stationary=False, cmd_stationary=False) == pytest.approx(
+        -0.20)
+
+
+def test_stm32_velocity_fuses_imu_gyro_yaw_and_falls_back(ros, monkeypatch):
+    monkeypatch.setattr(robot.serial, 'Serial', lambda **kwargs: (_ for _ in ()).throw(
+        robot.serial.SerialException('no hardware in imu fusion test')))
+    node = robot.TurnOnTraymoverRobot(parameter_overrides=[
+        Parameter('odom_source_mode', value='stm32_velocity'),
+        Parameter('angular_feedback_sign', value=-1),
+        Parameter('use_imu_yaw', value=True),
+        Parameter('imu_yaw_sign', value=1),
+        Parameter('imu_timeout_sec', value=0.25),
+    ])
+    try:
+        # Calibrate stationary bias (+0.02 rad/s) on first frame.
+        imu_msg = robot.Imu()
+        imu_msg.angular_velocity.z = 0.02
+        node.imu_callback(imu_msg)
+        still = robot.parse_motor_feedback_frame(feedback(0, 0))
+        node.handle_motor_feedback(still, Time(sec=10, nanosec=0))
+        assert node.odom_yaw == pytest.approx(0.0)
+
+        # Turn: STM32 slips and only reports 0.08 rad/s (-80 mrad/s raw), while
+        # IMU measures true 0.20 rad/s (+0.02 bias = 0.22 raw) over 0.1 s.
+        imu_msg.angular_velocity.z = 0.22
+        node.imu_callback(imu_msg)
+        slipping_turn = robot.parse_motor_feedback_frame(feedback(0, -80))
+        node.handle_motor_feedback(slipping_turn, Time(sec=10, nanosec=100000000))
+        assert node.odom_yaw == pytest.approx(0.020, abs=1e-4)
+
+        # Simulate stale IMU (>0.25 s old): must gracefully fall back to STM32 wz (+0.08 rad/s).
+        node.imu_yaw.last_sample_mono = time.monotonic() - 1.0
+        node.handle_motor_feedback(slipping_turn, Time(sec=10, nanosec=200000000))
+        assert node.odom_yaw == pytest.approx(0.028, abs=1e-4)
+    finally:
+        node.destroy_node()

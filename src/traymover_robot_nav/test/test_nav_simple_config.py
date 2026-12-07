@@ -159,9 +159,7 @@ def test_nav2_option10_has_no_dynamic_obstacle_stop_chain():
     local_costmap = params['local_costmap']['local_costmap']['ros__parameters']
     global_costmap = params['global_costmap']['global_costmap']['ros__parameters']
 
-    assert follow_path['plugin'] == (
-        'nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController'
-    )
+    assert follow_path['plugin'] == 'traymover_robot_nav::StraightTrackingController'
     assert follow_path['use_collision_detection'] is False
     assert follow_path['use_rotate_to_heading'] is True
     assert follow_path['allow_reversing'] is False
@@ -294,7 +292,10 @@ def test_option16_launcher_menu_keeps_option10_baseline_separate():
     assert 'realsense_depth_topic:=\'${realsense_depth_topic}\'' in launcher_text
     assert 'realsense_info_topic:=\'${realsense_info_topic}\'' in launcher_text
     assert 'realsense_scan_topic:=\'${realsense_scan_topic}\'' in launcher_text
-    assert 'Option 16 expects RealSense camera driver to be running' in launcher_text
+    obstacle_launcher = launcher_text.split(
+        'action_start_nav_lidar_realsense_obstacle() {', 1)[1].split('\n}', 1)[0]
+    assert 'action_start_auto_estop false' in obstacle_launcher
+    assert 'start_realsense_driver:=true' in obstacle_launcher
 
 
 def test_option16_uses_validated_absolute_pcd_projection_rule():

@@ -8,7 +8,9 @@ STM32 chassis controller, parses the returned motor feedback frame, and
 publishes raw wheel odometry on /odom.
 """
 
+import errno
 import math
+import os
 import time
 from dataclasses import dataclass
 
@@ -17,9 +19,9 @@ from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 import serial
-from sensor_msgs.msg import BatteryState, JointState
+from sensor_msgs.msg import BatteryState, Imu, JointState
 from std_msgs.msg import Bool, Int16, UInt8
 from std_srvs.srv import SetBool
 from tf2_ros import TransformBroadcaster
@@ -111,6 +113,81 @@ class MotorStatus:
     right_scale: int
     motor_filter: int
     version: int
+
+
+class ImuGyroYawEstimator:
+    """Estimate body yaw rate from IMU gyro Z with stationary ZUPT bias tracking."""
+
+    def __init__(
+        self,
+        yaw_sign: int = 1,
+        timeout_sec: float = 0.25,
+        deadband_radps: float = 0.008,
+        bias_samples: int = 20,
+        zupt_alpha: float = 0.02,
+    ):
+        if yaw_sign not in (-1, 1):
+            raise ValueError('imu_yaw_sign must be +1 or -1')
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+            raise ValueError('imu_timeout_sec must be finite and positive')
+        if not math.isfinite(deadband_radps) or deadband_radps < 0.0:
+            raise ValueError('imu_gyro_deadband_radps must be finite and nonnegative')
+        self.yaw_sign = int(yaw_sign)
+        self.timeout_sec = float(timeout_sec)
+        self.deadband_radps = float(deadband_radps)
+        self.bias_samples = max(1, int(bias_samples))
+        self.zupt_alpha = float(zupt_alpha)
+        self.bias = 0.0
+        self.bias_count = 0
+        self.latest_raw_wz = None
+        self.last_sample_mono = None
+        self._window_sum = 0.0
+        self._window_count = 0
+
+    def add_sample(self, raw_wz: float, now_mono: float) -> bool:
+        if not math.isfinite(raw_wz) or abs(raw_wz) > 10.0:
+            return False
+        self.latest_raw_wz = float(raw_wz)
+        self.last_sample_mono = float(now_mono)
+        self._window_sum += self.latest_raw_wz
+        self._window_count += 1
+        return True
+
+    def consume_wz(
+        self,
+        now_mono: float,
+        *,
+        wheel_stationary: bool,
+        cmd_stationary: bool,
+    ) -> float | None:
+        if (
+            self.last_sample_mono is None
+            or self.latest_raw_wz is None
+            or (now_mono - self.last_sample_mono) > self.timeout_sec
+        ):
+            self._window_sum = 0.0
+            self._window_count = 0
+            return None
+
+        if self._window_count > 0:
+            mean_raw_wz = self._window_sum / self._window_count
+            self._window_sum = 0.0
+            self._window_count = 0
+        else:
+            mean_raw_wz = self.latest_raw_wz
+
+        stationary = wheel_stationary and cmd_stationary
+        if stationary and abs(mean_raw_wz) < 0.10:
+            if self.bias_count < self.bias_samples:
+                self.bias_count += 1
+                self.bias += (mean_raw_wz - self.bias) / self.bias_count
+            elif abs(mean_raw_wz - self.bias) < 0.05:
+                self.bias += self.zupt_alpha * (mean_raw_wz - self.bias)
+
+        wz = self.yaw_sign * (mean_raw_wz - self.bias)
+        if stationary and abs(wz) < self.deadband_radps:
+            wz = 0.0
+        return wz
 
 
 def clamp_int16(value: int) -> int:
@@ -377,6 +454,10 @@ def integrate_diff_drive_step(
     return x, y, yaw
 
 
+class SerialPortBusy(RuntimeError):
+    """The chassis serial port is already in use."""
+
+
 class TurnOnTraymoverRobot(Node):
     """Traymover robot serial driver node."""
 
@@ -407,6 +488,11 @@ class TurnOnTraymoverRobot(Node):
         self.declare_parameter('feedback_max_gap_sec', 0.3)
         self.declare_parameter('auto_estop_enabled', False)
         self.declare_parameter('auto_estop_timeout_sec', 0.30)
+        self.declare_parameter('use_imu_yaw', False)
+        self.declare_parameter('imu_topic', '/imu/data_raw')
+        self.declare_parameter('imu_yaw_sign', 1)
+        self.declare_parameter('imu_timeout_sec', 0.25)
+        self.declare_parameter('imu_gyro_deadband_radps', 0.008)
 
         self.port_name = self.get_parameter('usart_port_name').value
         self.baud_rate = self.get_parameter('serial_baud_rate').value
@@ -440,6 +526,24 @@ class TurnOnTraymoverRobot(Node):
         self.auto_estop_timeout_sec = float(
             self.get_parameter('auto_estop_timeout_sec').value
         )
+        self.use_imu_yaw = bool(self.get_parameter('use_imu_yaw').value)
+        self.imu_topic = str(self.get_parameter('imu_topic').value)
+        self.imu_yaw_sign = int(self.get_parameter('imu_yaw_sign').value)
+        self.imu_timeout_sec = float(self.get_parameter('imu_timeout_sec').value)
+        self.imu_gyro_deadband_radps = float(
+            self.get_parameter('imu_gyro_deadband_radps').value
+        )
+        self.imu_yaw = (
+            ImuGyroYawEstimator(
+                yaw_sign=self.imu_yaw_sign,
+                timeout_sec=self.imu_timeout_sec,
+                deadband_radps=self.imu_gyro_deadband_radps,
+            )
+            if self.use_imu_yaw
+            else None
+        )
+        self._node_start_mono = time.monotonic()
+        self._imu_yaw_active_logged = False
 
         if self.left_encoder_sign == 0:
             self.left_encoder_sign = 1
@@ -507,11 +611,21 @@ class TurnOnTraymoverRobot(Node):
 
         self.serial_port = None
         self._next_serial_open_mono = 0.0
-        self.open_serial_port()
+        try:
+            self.open_serial_port(fail_if_busy=True)
+        except SerialPortBusy as exc:
+            self.get_logger().error(str(exc))
+            super().destroy_node()
+            raise
 
         self.cmd_vel_sub = self.create_subscription(
             Twist, '/cmd_vel', self.cmd_vel_callback, 2
         )
+        self.imu_sub = None
+        if self.imu_yaw is not None and self.odom_enabled:
+            self.imu_sub = self.create_subscription(
+                Imu, self.imu_topic, self.imu_callback, qos_profile_sensor_data
+            )
         self.odom_pub = self.create_publisher(Odometry, 'odom', 10) if self.odom_enabled else None
         self.joint_state_pub = None
         if self.odom_enabled and self.odom_source_mode == 'stm32_velocity':
@@ -573,7 +687,7 @@ class TurnOnTraymoverRobot(Node):
             self._last_warning_times[key] = now
             self.get_logger().warn(message)
 
-    def open_serial_port(self):
+    def open_serial_port(self, *, fail_if_busy=False):
         self._next_serial_open_mono = time.monotonic() + SERIAL_RETRY_INTERVAL_SEC
         port = None
         try:
@@ -585,13 +699,18 @@ class TurnOnTraymoverRobot(Node):
                 parity=serial.PARITY_NONE,
                 timeout=0.0,
                 write_timeout=0.1,
-                exclusive=True if self.odom_source_mode == 'stm32_velocity' else None,
+                exclusive=True,
             )
             port.reset_input_buffer()
             port.reset_output_buffer()
         except OSError as exc:
             if port is not None:
                 port.close()
+            if fail_if_busy and exc.errno in (errno.EAGAIN, errno.EBUSY):
+                raise SerialPortBusy(
+                    f'STM32 serial port is already in use: {self.port_name}. '
+                    'Stop the existing chassis driver before starting another.'
+                ) from exc
             retry = ' Retrying automatically.' if self.odom_source_mode == 'stm32_velocity' else ''
             self.throttled_warn('serial_open', f'Cannot open {self.port_name}: {exc}.{retry}')
             return
@@ -626,10 +745,17 @@ class TurnOnTraymoverRobot(Node):
             return
 
         if self.odom_source_mode == 'stm32_velocity':
+            imu_summary = (
+                f'use_imu_yaw=True ({self.imu_topic}, sign={self.imu_yaw_sign:+d}, '
+                f'timeout={self.imu_timeout_sec:.2f}s)'
+                if self.imu_yaw is not None
+                else 'use_imu_yaw=False'
+            )
             self.get_logger().info(
                 'STM32 measured velocity odometry: bytes 29:31 mm/s -> m/s, '
                 '31:33 millirad/s -> rad/s; ROS-time integration, '
                 f'angular_feedback_sign={self.angular_feedback_sign:+d}, '
+                f'{imu_summary}, '
                 f'max_gap={self.feedback_max_gap_sec:.3f}s, '
                 f'publish_odom_tf={self.publish_odom_tf}.')
             return
@@ -639,6 +765,10 @@ class TurnOnTraymoverRobot(Node):
             f'with wheel_track={self.wheel_track:.3f} m, wheel_diameter={self.wheel_diameter:.3f} m, '
             f'publish_odom_tf={self.publish_odom_tf}.'
         )
+
+    def imu_callback(self, msg: Imu):
+        if self.imu_yaw is not None:
+            self.imu_yaw.add_sample(msg.angular_velocity.z, time.monotonic())
 
     def cmd_vel_callback(self, twist: Twist):
         if self.estop_active or (self.odom_source_mode == 'stm32_velocity' and
@@ -894,7 +1024,34 @@ class TurnOnTraymoverRobot(Node):
         # Express the raw STM32 body velocity in ROS axes before using it
         # for odometry, TF, or wheel joint states.
         vx = feedback.linear_velocity_mps
-        wz = self.angular_feedback_sign * feedback.angular_velocity_rads
+        stm32_wz = self.angular_feedback_sign * feedback.angular_velocity_rads
+        wz = stm32_wz
+        if self.imu_yaw is not None and self.odom_source_mode == 'stm32_velocity':
+            wheel_stationary = abs(vx) < 0.005 and abs(stm32_wz) < 0.005
+            cmd_stationary = abs(self.vel_x) < 1e-4 and abs(self.vel_th) < 1e-4
+            imu_wz = self.imu_yaw.consume_wz(
+                now_mono,
+                wheel_stationary=wheel_stationary,
+                cmd_stationary=cmd_stationary,
+            )
+            if imu_wz is not None:
+                wz = imu_wz
+                if not self._imu_yaw_active_logged:
+                    self._imu_yaw_active_logged = True
+                    self.get_logger().info(
+                        f'IMU gyro yaw fusion active on {self.imu_topic} '
+                        f'(sign={self.imu_yaw_sign:+d}, bias={self.imu_yaw.bias:.5f} rad/s).'
+                    )
+            else:
+                if self._imu_yaw_active_logged:
+                    self._imu_yaw_active_logged = False
+                if now_mono - self._node_start_mono >= 2.0:
+                    self.throttled_warn(
+                        'imu_yaw_fallback',
+                        f'IMU gyro yaw unavailable/stale on {self.imu_topic}; '
+                        'falling back to STM32 angular velocity.',
+                        interval=5.0,
+                    )
         if self.odom_source_mode == 'stm32_velocity':
             stamp_ns = stamp.sec * 1000000000 + stamp.nanosec
             previous = self._last_velocity_stamp_ns
@@ -1131,13 +1288,17 @@ class TurnOnTraymoverRobot(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = TurnOnTraymoverRobot()
+    node = None
     try:
+        node = TurnOnTraymoverRobot()
         rclpy.spin(node)
+    except SerialPortBusy:
+        raise SystemExit(os.EX_TEMPFAIL) from None
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
 

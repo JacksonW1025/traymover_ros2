@@ -35,6 +35,12 @@ def navigation_parameters(share, planner, gate):
     local = params['local_costmap']['local_costmap']['ros__parameters']
     global_map = params['global_costmap']['global_costmap']['ros__parameters']
     local['static_layer'] = global_map['static_layer'].copy()
+    # Push global paths further away from inner turn corners in open spaces
+    # while keeping soft costs below INSCRIBED for narrow corridors.
+    global_map['inflation_layer'].update(
+        inflation_radius=1.80,
+        cost_scaling_factor=1.3,
+    )
     for costmap in (local, global_map):
         costmap['update_frequency'] = 5.0
         costmap['track_unknown_space'] = True
@@ -45,7 +51,9 @@ def navigation_parameters(share, planner, gate):
     params['planner_server']['ros__parameters']['GridBased'].update(
         planner, plugin='traymover_robot_nav::Option22LocalDetour',
         tracking_clearance_m=gate['motion_clearance_m'],
-        allow_unknown=False, tolerance=0.0)
+        allow_unknown=False, tolerance=0.0,
+        # The Option 22 static route checks its full custom footprint itself.
+        prefer_direct_path=False)
     follow = params['controller_server']['ros__parameters']['FollowPath']
     follow.update(
         desired_linear_vel=gate['cruise_linear_speed_mps'],
@@ -59,6 +67,7 @@ def navigation_parameters(share, planner, gate):
         rotate_to_heading_angular_vel=gate['in_place_angular_limit_radps'],
         max_angular_accel=4.4,
         use_collision_detection=True,
+        straight_route_state_topic='/option22/planner_state',
     )
     return params
 
@@ -123,7 +132,10 @@ def launch_nodes(context, nav, base):
                         SetRemap(src='/cmd_vel', dst='/option22/cmd_vel_safe'),
                         SetRemap(src='/traymover_estop/auto_request', dst='/option22/auto_request'),
                         include(base, 'base_serial.launch.py',
-                                use_imu='false', odom_source_mode='stm32_velocity',
+                                use_imu=LaunchConfiguration('use_imu'),
+                                use_imu_yaw=LaunchConfiguration('use_imu'),
+                                imu_yaw_sign=LaunchConfiguration('imu_yaw_sign'),
+                                odom_source_mode='stm32_velocity',
                                 robot_config=LaunchConfiguration('robot_config'),
                                 auto_estop_enabled='true'),
                         include(base, 'traymover_lidar.launch.py', enable_scan_bridge='false'),
@@ -180,6 +192,7 @@ def generate_launch_description():
         'robot_config': str(base / 'config' / 'stm32_navigation.yaml'),
         'bringup_hardware': 'false', 'launch_rviz': 'false', 'use_sim_time': 'false',
         'start_realsense_driver': 'true',
+        'use_imu': 'true', 'imu_yaw_sign': '',
         'height_boost_enabled': 'false', 'height_boost_min_z': '2.0',
         'auto_correction_enabled': 'true',
         'depth_topic': '/camera/camera/depth/image_rect_raw',

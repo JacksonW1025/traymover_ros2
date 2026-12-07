@@ -47,7 +47,9 @@ def _configuration(path):
     params = load(path)
     costmap = params['global_costmap']['global_costmap']['ros__parameters']
     planner = params['planner_server']['ros__parameters']['GridBased']
-    assert planner['plugin'] == 'nav2_navfn_planner/NavfnPlanner'
+    expected_plugin = ('traymover_robot_nav::StraightLinePlanner' if path.parent == PKG_ROOT / 'config'
+                       else 'nav2_navfn_planner/NavfnPlanner')
+    assert planner['plugin'] == expected_plugin
     assert planner['use_astar'] is False
     assert costmap['resolution'] == 0.05
     footprint = ast.literal_eval(costmap['footprint'])

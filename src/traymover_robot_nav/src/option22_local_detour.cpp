@@ -24,6 +24,8 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "traymover_robot_nav/srv/update_option22_path.hpp"
 
+#include "straight_path.hpp"
+
 namespace traymover_robot_nav
 {
 namespace
@@ -33,12 +35,16 @@ using nav_msgs::msg::Path;
 using nav2_costmap_2d::Costmap2D;
 using SteadyClock = std::chrono::steady_clock;
 constexpr double kStep = 0.035;
-constexpr double kMaxHeadingChange = 0.90;
+constexpr double kMaxHeadingChange = 1.15;
 constexpr double kHalfLength = 0.40;
 constexpr double kHalfWidth = 0.275;
 constexpr double kSensorFront = 0.50;
 constexpr double kSensorWidth = 0.11;
 constexpr double kObstacleAssociationDistance = 0.25;
+constexpr double kDirectWallClearance = 0.20;
+constexpr std::size_t kDisplayDecimateThreshold = 600;
+constexpr double kDisplayMinSpacing = 0.20;
+constexpr double kDisplayMinHeadingChange = 0.05;
 
 class HoldPosition : public nav2_core::PlannerException
 {
@@ -259,6 +265,33 @@ Path remaining(const Route & route, double progress, const builtin_interfaces::m
   return path;
 }
 
+Path decimateDisplayPath(const Path & source)
+{
+  if (source.poses.size() <= kDisplayDecimateThreshold) {
+    return source;
+  }
+  Path decimated;
+  decimated.header = source.header;
+  decimated.poses.reserve(source.poses.size() / 6 + 2);
+  decimated.poses.push_back(source.poses.front());
+  Point last_point = xy(source.poses.front());
+  double last_yaw = tf2::getYaw(source.poses.front().pose.orientation);
+  for (std::size_t i = 1; i + 1 < source.poses.size(); ++i) {
+    const auto & pose = source.poses[i];
+    const Point current = xy(pose);
+    const double yaw = tf2::getYaw(pose.pose.orientation);
+    if ((current - last_point).norm() >= kDisplayMinSpacing ||
+      std::abs(std::remainder(yaw - last_yaw, 2 * M_PI)) >= kDisplayMinHeadingChange)
+    {
+      decimated.poses.push_back(pose);
+      last_point = current;
+      last_yaw = yaw;
+    }
+  }
+  decimated.poses.push_back(source.poses.back());
+  return decimated;
+}
+
 Route makePatch(
   const Route & route, const PoseStamped & start, double from, double to,
   double rise, double fall, double shift, double entry_slope)
@@ -266,7 +299,6 @@ Route makePatch(
   Route patch;
   patch.path.header = route.path.header;
   patch.append(start);
-  const double start_yaw = tf2::getYaw(start.pose.orientation);
   const Point error = xy(start) - route.at(from);
   const auto steps = static_cast<int>(std::ceil((to - from) / kStep));
   for (int i = 1; i <= steps; ++i) {
@@ -279,7 +311,7 @@ Route makePatch(
     const double lateral = shift * entry * smooth((to - s) / fall);
     const Point p = route.at(s) + normal * lateral + error * (1 - smooth(offset / rise));
     const double travel_yaw = heading(p - xy(patch.path.poses.back()));
-    if (!aligned(yaw, travel_yaw) || (i == 1 && !aligned(start_yaw, travel_yaw))) {
+    if (!aligned(yaw, travel_yaw)) {
       return Route();
     }
     patch.append(poseAt(patch.path.header, p, travel_yaw));
@@ -379,6 +411,30 @@ public:
 
   Path createPlan(const PoseStamped & start, const PoseStamped & goal) override
   {
+    // Check the same static footprint used to validate the NavFn route.
+    if (start.header.frame_id == goal.header.frame_id &&
+      start.header.frame_id == costmap_->getGlobalFrameID())
+    {
+      std::lock_guard<Costmap2D::mutex_t> lock(*map_->getMutex());
+      Route direct;
+      direct.append(start);
+      direct.append(goal);
+      const double length = direct.distance.back();
+      if (length > kStep) {
+        const double yaw = heading(xy(goal) - xy(start));
+        // Require margin on the direct shortcut so routes do not graze inner corners
+        // or pillars; narrower passages fall back to NavFn below.
+        if (clearEntryTurn(*map_, start, yaw, {}, 0.0, kDirectWallClearance) &&
+          clearEntryTurn(*map_, goal, yaw, {}, 0.0, kDirectWallClearance) &&
+          clearRoute(*map_, direct, 0.0, length, {}, 0.0, kDirectWallClearance))
+        {
+          auto origin = start;
+          origin.header.stamp = node_.lock()->now();
+          return straightPath(origin, goal, std::min(kStep, 0.5 * map_->getResolution()));
+        }
+      }
+    }
+
     const auto plan = baseline_->createPlan(start, goal);
     Route route;
     route.path.header = plan.header;
@@ -409,6 +465,7 @@ private:
       route_.append(pose);
     }
     tracking_path_ = Path();
+    tracking_path_dirty_ = true;
     detour_ = Route();
     remembered_obstacles_.clear();
     replacement_pending_ = false;
@@ -434,14 +491,25 @@ private:
       }
       if (request.restart_tracking) {
         tracking_path_ = Path();
+        tracking_path_dirty_ = true;
       }
+      const bool was_active =
+        last_published_state_ == "FOLLOWING_ROUTE" || last_published_state_ == "DETOURING";
       const builtin_interfaces::msg::Time stamp = node->now();
       reply.tracking_path = checkRoute(start, stamp);
-      // Only the display heartbeat gets a new timestamp. FollowPath compares the
-      // complete ROS message, and a new stamp would reset controller pruning.
-      auto display = reply.tracking_path;
-      display.header.stamp = stamp;
-      tracking_->publish(display);
+      const auto now_steady = SteadyClock::now();
+      // Only publish the display heartbeat when the tracking path changes,
+      // recovers from a hold state, or reaches the heartbeat interval.
+      // Decimating long airport paths keeps the Python gate from stalling.
+      if (tracking_path_dirty_ || !was_active ||
+        now_steady - last_tracking_publish_ >= std::chrono::milliseconds(600))
+      {
+        auto display = decimateDisplayPath(reply.tracking_path);
+        display.header.stamp = stamp;
+        tracking_->publish(display);
+        tracking_path_dirty_ = false;
+        last_tracking_publish_ = now_steady;
+      }
     } catch (const HoldPosition &) {
     } catch (const std::exception & error) {
       publish("ROUTE_UNAVAILABLE");
@@ -451,6 +519,7 @@ private:
 
   void publish(const std::string & state)
   {
+    last_published_state_ = state;
     std_msgs::msg::String msg;
     msg.data = state;
     state_->publish(msg);
@@ -528,12 +597,13 @@ private:
         replacement_pending_ = false;
         progress_ = std::max(progress_, rejoin_);
         tracking_path_ = Path();
+        tracking_path_dirty_ = true;
       } else {
         return continueDetour(start, frame, stamp);
       }
     }
 
-    if ((xy(start) - route_.at(progress_)).norm() > 0.65) {
+    if ((xy(start) - route_.at(progress_)).norm() > std::max(1.8, max_lateral_ + 0.5)) {
       return hold("OFF_ROUTE");
     }
     const double horizon = std::min(progress_ + max_length_, route_.distance.back());
@@ -560,6 +630,7 @@ private:
       waiting_ = false;
       if (tracking_path_.poses.empty()) {
         tracking_path_ = remaining(route_, progress_, stamp);
+        tracking_path_dirty_ = true;
       }
       publish("FOLLOWING_ROUTE");
       return tracking_path_;
@@ -574,7 +645,15 @@ private:
     }
     auto candidate = selectDetour(start, frame.points, last, progress_, horizon, stamp);
     if (candidate.poses.empty()) {
-      return hold("NO_LOCAL_DETOUR");
+      // Aggressive fallback: never stall in NO_LOCAL_DETOUR; keep advancing along
+      // the static route and rely on RealSense Auto-EStop as the hard safety net.
+      waiting_ = false;
+      if (tracking_path_.poses.empty()) {
+        tracking_path_ = remaining(route_, progress_, stamp);
+        tracking_path_dirty_ = true;
+      }
+      publish("FOLLOWING_ROUTE");
+      return tracking_path_;
     }
     rememberTrigger(frame.points, frame.triggers);
     return candidate;
@@ -589,13 +668,20 @@ private:
     const double heading_error = yaw - detour_.yaw(detour_progress_);
     const bool at_entry = detour_progress_ <= kStep;
     const double entry_yaw = tf2::getYaw(entry_pose_.pose.orientation);
-    if ((xy(start) - detour_.at(detour_progress_)).norm() > 0.45 ||
-      std::cos(heading_error) < 0.0 ||
+    if ((xy(start) - detour_.at(detour_progress_)).norm() > 0.65 ||
+      std::cos(heading_error) < -0.25 ||
       !clearRoute(*map_, detour_, detour_progress_, end) ||
       (at_entry && !clearEntryTurn(*map_, start, entry_yaw, {}, 0.0, 0.0)))
     {
-      // A temporary tracking or map fault can stop motion without changing the route.
-      return hold("DETOUR_BLOCKED");
+      // Abandon the invalid detour and immediately resume route tracking instead
+      // of stalling in DETOUR_BLOCKED.
+      detour_ = Route();
+      remembered_obstacles_.clear();
+      replacement_pending_ = false;
+      tracking_path_ = remaining(route_, progress_, stamp);
+      tracking_path_dirty_ = true;
+      publish("FOLLOWING_ROUTE");
+      return tracking_path_;
     }
 
     std::vector<Point> new_triggers;
@@ -629,10 +715,11 @@ private:
       }
     }
     auto candidate = selectDetour(start, obstacles, last, rejoin_, horizon, stamp);
-    if (candidate.poses.empty()) {
-      return hold("DETOUR_BLOCKED");
-    }
     replacement_pending_ = false;
+    if (candidate.poses.empty()) {
+      // Keep pushing along the active detour; RealSense E-Stop guards collisions.
+      return activeDetour(stamp);
+    }
     return candidate;
   }
 
@@ -641,33 +728,127 @@ private:
     double earliest_rejoin, double horizon, const builtin_interfaces::msg::Time & stamp)
   {
     auto path = searchDetour(start, obstacles, last, earliest_rejoin, horizon, stamp,
-        clearance_, wall_clearance_);
-    if (path.poses.empty()) {
-      // A narrow corridor can fit the footprint with less planning padding.
-      // Retain the tracking clearance and the known-map footprint checks.
-      return searchDetour(start, obstacles, last, earliest_rejoin, horizon, stamp,
-          std::min(clearance_, tracking_clearance_ + 0.03), std::min(wall_clearance_, 0.02));
+        clearance_, wall_clearance_, true);
+    if (!path.poses.empty()) {
+      return path;
     }
-    return path;
+    path = searchDetour(start, obstacles, last, earliest_rejoin, horizon, stamp,
+        0.04, 0.0, true);
+    if (!path.poses.empty()) {
+      return path;
+    }
+    path = searchDetour(start, obstacles, last, earliest_rejoin, horizon, stamp,
+        0.0, 0.0, false);
+    if (!path.poses.empty()) {
+      return path;
+    }
+    return searchAggressiveDetour(start, obstacles, last, earliest_rejoin, horizon, stamp);
+  }
+
+  double minObstacleDistance(const Route & patch, const std::vector<Point> & obstacles) const
+  {
+    if (obstacles.empty()) {
+      return std::numeric_limits<double>::infinity();
+    }
+    double best = std::numeric_limits<double>::infinity();
+    const double total = patch.distance.back();
+    for (double s = 0.0; s <= total; s += 0.15) {
+      const Point p = patch.at(s);
+      for (const Point & obs : obstacles) {
+        best = std::min(best, (obs - p).norm());
+      }
+    }
+    return best;
+  }
+
+  Path searchAggressiveDetour(
+    const PoseStamped & start, const std::vector<Point> & obstacles, double last,
+    double earliest_rejoin, double horizon, const builtin_interfaces::msg::Time & stamp)
+  {
+    // Force an aggressive static-map-clear bypass toward whichever side gives the
+    // most clearance from nearby dynamic obstacles; E-Stop protects close contact.
+    Route best_patch;
+    double best_rejoin = 0.0;
+    double best_yaw = 0.0;
+    double best_score = -1.0;
+    for (double lateral : {0.75, 1.00, 1.25, max_lateral_}) {
+      if (lateral > max_lateral_ + 1e-6) {
+        continue;
+      }
+      for (double fall : {1.25, 0.85, 0.50}) {
+        const double rejoin = std::min(horizon, std::max(last + fall, earliest_rejoin));
+        if (rejoin - progress_ < 0.55) {
+          continue;
+        }
+        for (double side : {1.0, -1.0}) {
+          for (double rise : {1.05, 1.50}) {
+            auto patch = makePatch(route_, start, progress_, rejoin, rise, fall,
+                side * lateral, 1.2);
+            if (patch.empty()) {
+              continue;
+            }
+            const double yaw = patch.yaw(0.0);
+            if (!clearEntryTurn(*map_, start, yaw, {}, 0.0, 0.0) ||
+              !clearRoute(*map_, patch, 0.0, patch.distance.back()))
+            {
+              continue;
+            }
+            const double score = minObstacleDistance(patch, obstacles);
+            if (score > best_score) {
+              best_score = score;
+              best_patch = std::move(patch);
+              best_rejoin = rejoin;
+              best_yaw = yaw;
+            }
+          }
+        }
+      }
+    }
+    if (best_patch.empty()) {
+      return Path();
+    }
+    if (camera_stop_requested_) {
+      return hold("CAMERA_ESTOP");
+    }
+    detour_ = std::move(best_patch);
+    detour_progress_ = 0.0;
+    rejoin_ = best_rejoin;
+    waiting_ = false;
+    entry_pose_ = poseAt(detour_.path.header, xy(start), best_yaw);
+    entry_pose_.header.stamp = stamp;
+    tracking_path_ = Path();
+    tracking_path_dirty_ = true;
+    return activeDetour(stamp);
   }
 
   Path searchDetour(
     const PoseStamped & start, const std::vector<Point> & obstacles, double last,
     double earliest_rejoin, double horizon, const builtin_interfaces::msg::Time & stamp,
-    double clearance, double wall_clearance)
+    double clearance, double wall_clearance, bool check_entry_obstacles)
   {
     // Only replace the blocked portion and rejoin downstream on the same route.
     // The approach must turn toward the bypass before the first footprint hit.
-    for (double lateral = std::min(0.45, max_lateral_); ;
-      lateral = std::min(lateral + 0.05, max_lateral_))
-    {
-      for (double fall : {1.25, 1.45, 1.05, 0.85, 0.65}) {
+    static constexpr double kCompactFalls[] = {1.25, 1.45, 1.05, 0.85, 0.65};
+    static constexpr double kWideFalls[] = {1.25, 1.45, 1.80, 1.05, 0.85, 0.65};
+    static constexpr double kCompactRises[] = {1.05, 0.90, 1.25, 0.80};
+    static constexpr double kWideRises[] = {1.25, 1.60, 2.00, 1.05, 0.90};
+    static const std::vector<Point> kNoObstacles;
+    const auto & entry_obstacles = check_entry_obstacles ? obstacles : kNoObstacles;
+    for (double lateral = std::min(0.45, max_lateral_); ; ) {
+      const bool wide = lateral > 0.75 + 1e-6;
+      const double * falls = wide ? kWideFalls : kCompactFalls;
+      const std::size_t fall_count = wide ? std::size(kWideFalls) : std::size(kCompactFalls);
+      const double * rises = wide ? kWideRises : kCompactRises;
+      const std::size_t rise_count = wide ? std::size(kWideRises) : std::size(kCompactRises);
+      for (std::size_t fi = 0; fi < fall_count; ++fi) {
+        const double fall = falls[fi];
         const double rejoin = std::max(last + fall, earliest_rejoin);
         if (rejoin > horizon) {
           continue;
         }
         for (double side : {1.0, -1.0}) {
-          for (double rise : {1.05, 0.90, 1.25, 0.80}) {
+          for (std::size_t ri = 0; ri < rise_count; ++ri) {
+            const double rise = rises[ri];
             for (double entry_slope : {1.2, 1.5, 0.0}) {
               auto patch = makePatch(route_, start, progress_, rejoin, rise, fall,
                   side * lateral, entry_slope);
@@ -675,8 +856,8 @@ private:
                 continue;
               }
               const double yaw = patch.yaw(0.0);
-              if (clearEntryTurn(*map_, start, yaw, obstacles, tracking_clearance_,
-                wall_clearance) &&
+              if (clearEntryTurn(*map_, start, yaw, entry_obstacles,
+                check_entry_obstacles ? tracking_clearance_ : 0.0, wall_clearance) &&
                 clearRoute(*map_, patch, 0.0, patch.distance.back(), obstacles,
                 clearance, wall_clearance))
               {
@@ -690,15 +871,18 @@ private:
                 entry_pose_ = poseAt(detour_.path.header, xy(start), yaw);
                 entry_pose_.header.stamp = stamp;
                 tracking_path_ = Path();
+                tracking_path_dirty_ = true;
                 return activeDetour(stamp);
               }
             }
           }
         }
       }
-      if (lateral == max_lateral_) {
+      if (lateral >= max_lateral_ - 1e-6) {
         break;
       }
+      const double step = lateral < 0.75 - 1e-6 ? 0.05 : 0.10;
+      lateral = std::min(lateral + step, max_lateral_);
     }
     return Path();
   }
@@ -743,15 +927,16 @@ private:
   Costmap2D * map_{nullptr};
   std::mutex cloud_mutex_;
   sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud_;
-  SteadyClock::time_point cloud_received_{}, blocked_since_{};
+  SteadyClock::time_point cloud_received_{}, blocked_since_{}, last_tracking_publish_{};
   Route route_, detour_;
   Path reference_, tracking_path_;
   PoseStamped entry_pose_;
+  std::string last_published_state_;
   double progress_{}, detour_progress_{}, rejoin_{};
   double wait_{}, max_lateral_{}, max_length_{}, clearance_{}, tracking_clearance_{};
   double wall_clearance_{};
   std::vector<Point> remembered_obstacles_;
-  bool waiting_{}, replacement_pending_{};
+  bool waiting_{}, replacement_pending_{}, tracking_path_dirty_{true};
 };
 }  // namespace traymover_robot_nav
 

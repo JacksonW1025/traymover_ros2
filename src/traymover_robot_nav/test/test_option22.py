@@ -117,14 +117,23 @@ def test_chassis_and_controller_have_separate_scoped_transports(monkeypatch, bri
 
     config = yaml.safe_load((PKG / 'config' / 'option22_obstacles.yaml').read_text())
     assert config['gate'] == CONFIG
-    follow = module.navigation_parameters(PKG, **config)['controller_server']['ros__parameters'][
+    assert config['planner']['detour_max_lateral_m'] == 1.35
+    assert config['planner']['detour_max_length_m'] == 5.20
+    nav_params = module.navigation_parameters(PKG, **config)
+    global_inflation = nav_params['global_costmap']['global_costmap']['ros__parameters'][
+        'inflation_layer']
+    assert global_inflation['inflation_radius'] == 1.80
+    assert global_inflation['cost_scaling_factor'] == 1.3
+    follow = nav_params['controller_server']['ros__parameters'][
         'FollowPath']
+    assert follow['plugin'] == 'traymover_robot_nav::StraightTrackingController'
+    assert follow['straight_route_state_topic'] == '/option22/planner_state'
     assert follow['use_velocity_scaled_lookahead_dist'] and follow['use_interpolation']
     assert (follow['min_lookahead_dist'], follow['max_lookahead_dist']) == (.45, .65)
     assert follow['lookahead_time'] == 1.85
     assert follow['use_rotate_to_heading'] and follow['rotate_to_heading_min_angle'] == .65
     assert follow['desired_linear_vel'] == .50
-    assert follow['rotate_to_heading_angular_vel'] == .20
+    assert follow['rotate_to_heading_angular_vel'] == .15
     assert follow['use_collision_detection']
 
 
@@ -216,6 +225,14 @@ def test_rviz_estop_clears_old_route_and_waits_for_a_new_plan():
     node.latest_plan = Sample(4.35, 4.35, plan)
     ObstacleGateNode.update_display(node, stamp, 4.4, 4.4, Decision('FOLLOWING_ROUTE'))
     assert updates['path'][-1].poses
+    # Heartbeats with unchanged path content must not re-publish display_plan,
+    # and an off-path close return must not flicker the path while following.
+    published_before = len(updates['path'])
+    node.close_obstacle = True
+    node.latest_plan = Sample(4.45, 4.45, plan)
+    ObstacleGateNode.update_display(node, stamp, 4.46, 4.46, Decision('FOLLOWING_ROUTE'))
+    assert len(updates['path']) == published_before
+    node.close_obstacle = False
     ObstacleGateNode.update_display(node, stamp, 4.5, 4.5, Decision('NO_LOCAL_DETOUR'))
     assert not updates['stop'][-1].data and not updates['path'][-1].poses
     assert updates['marker'][-1].text == 'NO CLEAR DETOUR'
@@ -260,6 +277,9 @@ def test_swept_braking_checks_turns_and_allows_moving_away_from_soft_margin():
     assert not motion_is_clear(point, (0., .25), .08)
     assert motion_is_clear(point, (0., -.25), .08)
     assert not motion_is_clear(np.array([[.83, 0., .30]]), (.35, 0.), .08)
+    distant = np.array([[1.50, 0., .30]])
+    assert motion_is_clear(distant, (.50, 0.), .08)
+    assert not motion_is_clear(distant, (.70, 0.), .08)
 
 
 def test_ground_support_leaves_unobserved_gaps_and_isolated_points_unknown():

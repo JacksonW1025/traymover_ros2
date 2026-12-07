@@ -17,6 +17,14 @@
       <description>NavFn with costmap-checked straight segments.</description>
     </class>
   </library>
+  <library path="traymover_robot_nav_straight_tracking_controller">
+    <class
+      name="traymover_robot_nav::StraightTrackingController"
+      type="traymover_robot_nav::StraightTrackingController"
+      base_class_type="nav2_core::Controller">
+      <description>Regulated Pure Pursuit with straight-line tracking and wheel trim.</description>
+    </class>
+  </library>
   <library path="traymover_robot_nav_option22_local_detour">
     <class
       name="traymover_robot_nav::Option22LocalDetour"

@@ -19,20 +19,27 @@ def generate_launch_description():
     stm32_params = RewrittenYaml(
         source_file=os.path.join(nav, 'config', 'nav2_params.yaml'),
         param_rewrites={
+            f'{follow_path}.desired_linear_vel': '0.5',
             f'{follow_path}.rotate_to_heading_angular_vel': '0.25',
             f'{follow_path}.max_angular_accel': '4.4',
         },
         convert_types=True,
     )
-    # The field map was tracking at fitness 0.02–0.24, then accepted
-    # mismatches above 1.0. Correct twice as often with half the yaw step so
-    # each correction moves the controller's reference heading less.
+    # Keep localization.yaml's score_threshold (60.0) so open airport maps
+    # whose valid matches have fitness ~25-40 can initialize like option 10.
+    # Run NDT faster (~3 Hz, 6 threads, 30 max iterations) and restore the
+    # 0.08 rad rotation step so yaw corrections outpace STM32 wheel slip
+    # during detour turns instead of lagging 20-30 deg behind.
     stm32_localization_params = RewrittenYaml(
         source_file=os.path.join(nav, 'config', 'localization.yaml'),
         param_rewrites={
-            'score_threshold': '0.5',
-            'ndt_align_interval_s': '1.0',
-            'auto_correction_max_step_rotation': '0.04',
+            'ndt_align_interval_s': '0.35',
+            'ndt_num_threads': '6',
+            'ndt_max_iterations': '30',
+            'map_odom_smoothing': '0.45',
+            'auto_correction_confirmations': '3',
+            'auto_correction_max_step_translation': '0.10',
+            'auto_correction_max_step_rotation': '0.08',
         },
         convert_types=True,
     )

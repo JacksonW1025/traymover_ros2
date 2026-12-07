@@ -14,12 +14,20 @@ def load_yaml(file_path: str) -> dict:
     return yaml.safe_load(Path(file_path).read_text())
 
 
+def shutdown_if_serial_busy(event, _context):
+    if event.returncode == os.EX_TEMPFAIL:
+        raise RuntimeError('STM32 serial port is already in use')
+
+
 def include_base_launch(context, *args, **kwargs):
     cfg_path = LaunchConfiguration('traymover_param_yaml').perform(context)
     cfg = load_yaml(cfg_path)
     imu_mode = LaunchConfiguration('imu_mode').perform(context) or cfg['imu_mode']
     odom_source_mode = LaunchConfiguration('odom_source_mode').perform(context)
     use_imu = LaunchConfiguration('use_imu').perform(context).lower() == 'true'
+    use_imu_yaw_raw = context.launch_configurations.get('use_imu_yaw', '').strip().lower()
+    imu_yaw_sign_raw = context.launch_configurations.get('imu_yaw_sign', '').strip()
+    imu_topic_raw = context.launch_configurations.get('imu_topic', '').strip()
     auto_estop_enabled = (
         LaunchConfiguration('auto_estop_enabled').perform(context).lower()
         in ('true', '1', 'yes', 'on')
@@ -30,10 +38,17 @@ def include_base_launch(context, *args, **kwargs):
     robot_params = [LaunchConfiguration('robot_config')]
     if odom_source_mode:
         robot_params.append({'odom_source_mode': odom_source_mode})
-    robot_params.append({
+    overrides = {
         'auto_estop_enabled': auto_estop_enabled,
         'auto_estop_timeout_sec': auto_estop_timeout_sec,
-    })
+    }
+    if use_imu_yaw_raw:
+        overrides['use_imu_yaw'] = use_imu_yaw_raw in ('true', '1', 'yes', 'on')
+    if imu_yaw_sign_raw:
+        overrides['imu_yaw_sign'] = int(imu_yaw_sign_raw)
+    if imu_topic_raw:
+        overrides['imu_topic'] = imu_topic_raw
+    robot_params.append(overrides)
     nodes = [
         Node(
             package='turn_on_traymover_robot',
@@ -41,6 +56,7 @@ def include_base_launch(context, *args, **kwargs):
             name='turn_on_traymover_robot',
             output='screen',
             parameters=robot_params,
+            on_exit=shutdown_if_serial_busy,
         )
     ]
 
@@ -79,6 +95,16 @@ def generate_launch_description():
             'use_imu',
             default_value='true',
             description='Launch the external N300 Pro IMU driver.',
+        ),
+        DeclareLaunchArgument(
+            'use_imu_yaw',
+            default_value='',
+            description='Override use_imu_yaw gyro fusion on traymover_robot_node.',
+        ),
+        DeclareLaunchArgument(
+            'imu_yaw_sign',
+            default_value='',
+            description='Override imu_yaw_sign (+1 or -1) on traymover_robot_node.',
         ),
         DeclareLaunchArgument(
             'imu_mode',

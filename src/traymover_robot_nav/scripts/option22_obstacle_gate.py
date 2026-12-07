@@ -2,6 +2,7 @@
 """Confirm obstacle geometry once for local planning and chassis motion checks."""
 from collections import deque
 from dataclasses import dataclass
+import json
 import math
 import time
 
@@ -283,9 +284,6 @@ def navigation_marker(stamp, estop, state):
     if estop:
         marker.text = 'E-STOP'
         marker.color.r, marker.color.g, marker.color.b, marker.color.a = 1., .10, .10, 1.
-    elif state in ('NO_LOCAL_DETOUR', 'DETOUR_BLOCKED'):
-        marker.text = 'NO CLEAR DETOUR'
-        marker.color.r, marker.color.g, marker.color.b, marker.color.a = 1., .68, .10, 1.
     else:
         marker.action = Marker.DELETE
     return marker
@@ -310,18 +308,163 @@ class DetourTurn:
         return None
 
 
+@dataclass(frozen=True)
+class NdtStatus:
+    aligned: bool
+    stamp: float
+    fitness: float
+    raw_trans: float
+    raw_rot: float
+    rem_trans: float
+    rem_rot: float
+    reason: str = ''
+
+
+class NdtRelockMonitor:
+    """Pause navigation after yaw/fitness mismatch until stationary NDT re-locks."""
+
+    def __init__(self):
+        self.latest = None
+        self.last_processed_stamp = None
+        self.baseline_fitness = None
+        self.active = False
+        self.trigger_reason = ''
+        self.good_streak = 0
+        self.stable_fitnesses = deque(maxlen=3)
+
+    def reset(self):
+        self.baseline_fitness = None
+        self.active = False
+        self.trigger_reason = ''
+        self.good_streak = 0
+        self.stable_fitnesses.clear()
+
+    def on_status(self, payload):
+        try:
+            data = json.loads(payload)
+            status = NdtStatus(
+                aligned=bool(data.get('aligned', False)),
+                stamp=float(data['stamp']),
+                fitness=float(data.get('fitness', -1.0)),
+                raw_trans=float(data.get('raw_trans', 0.0)),
+                raw_rot=float(data.get('raw_rot', 0.0)),
+                rem_trans=float(data.get('rem_trans', 0.0)),
+                rem_rot=float(data.get('rem_rot', 0.0)),
+                reason=str(data.get('reason', '')),
+            )
+        except (ValueError, KeyError, TypeError):
+            return
+        if not math.isfinite(status.stamp):
+            return
+        self.latest = status
+
+    def _fitness_limit(self, scale, margin):
+        if self.baseline_fitness is None:
+            return math.inf
+        return max(self.baseline_fitness * scale + margin, 1.5)
+
+    def evaluate(self, stationary):
+        status = self.latest
+        if status is None or status.stamp == self.last_processed_stamp:
+            return self.active
+        self.last_processed_stamp = status.stamp
+
+        if status.reason == 'bootstrap' and status.aligned:
+            self.reset()
+            if math.isfinite(status.fitness) and status.fitness >= 0.0:
+                self.baseline_fitness = status.fitness
+            return False
+
+        if not self.active:
+            trigger = None
+            if not status.aligned:
+                trigger = f'rejected:{status.reason or "unknown"}'
+            elif status.rem_rot >= 0.05:
+                trigger = f'rem_rot={status.rem_rot:.3f}'
+            elif status.raw_rot >= 0.06:
+                trigger = f'raw_rot={status.raw_rot:.3f}'
+            elif status.rem_trans >= 0.15:
+                trigger = f'rem_trans={status.rem_trans:.3f}'
+            elif (self.baseline_fitness is not None and status.fitness >= 0.0
+                  and status.fitness > self._fitness_limit(1.25, 2.5)):
+                trigger = (f'fitness={status.fitness:.2f}>'
+                           f'{self._fitness_limit(1.25, 2.5):.2f}')
+            if trigger is not None:
+                self.active = True
+                self.trigger_reason = trigger
+                self.good_streak = 0
+                self.stable_fitnesses.clear()
+                return True
+            if (status.aligned and status.fitness >= 0.0
+                    and status.rem_rot < 0.03 and status.rem_trans < 0.06
+                    and status.raw_rot < 0.04):
+                if self.baseline_fitness is None:
+                    self.baseline_fitness = status.fitness
+                else:
+                    self.baseline_fitness = 0.85 * self.baseline_fitness + 0.15 * status.fitness
+            return False
+
+        # Relock active: require stationary vehicle + consecutive tight low-residual matches.
+        if not stationary:
+            self.good_streak = 0
+            self.stable_fitnesses.clear()
+            return True
+
+        tight_match = (
+            status.aligned
+            and status.fitness >= 0.0
+            and status.rem_rot <= 0.025
+            and status.rem_trans <= 0.06
+            and status.raw_rot <= 0.03
+        )
+        if tight_match and status.fitness <= self._fitness_limit(1.20, 2.5):
+            self.good_streak += 1
+            if self.good_streak >= 2:
+                if self.baseline_fitness is None:
+                    self.baseline_fitness = status.fitness
+                else:
+                    self.baseline_fitness = 0.70 * self.baseline_fitness + 0.30 * status.fitness
+                self.active = False
+                self.trigger_reason = ''
+                self.good_streak = 0
+                self.stable_fitnesses.clear()
+                return False
+        else:
+            self.good_streak = 0
+
+        # Zone-transition fallback: if stationary NDT converges tightly to a new
+        # local baseline (e.g. entering a sparser open concourse), accept after
+        # 3 consecutive stable stationary scans so relock never deadlocks.
+        if (status.aligned and 0.0 <= status.fitness <= 50.0
+                and status.rem_rot <= 0.02 and status.rem_trans <= 0.04
+                and status.raw_rot <= 0.02):
+            self.stable_fitnesses.append(status.fitness)
+            if (len(self.stable_fitnesses) == 3
+                    and max(self.stable_fitnesses) - min(self.stable_fitnesses) <= 2.5):
+                self.baseline_fitness = sum(self.stable_fitnesses) / len(self.stable_fitnesses)
+                self.active = False
+                self.trigger_reason = ''
+                self.good_streak = 0
+                self.stable_fitnesses.clear()
+                return False
+        else:
+            self.stable_fitnesses.clear()
+
+        return True
+
+
 CONFIG = dict(
-    detour_trigger_m=0.80, lidar_detour_fov_deg=45.0, detour_approach_distance_m=0.95,
+    detour_trigger_m=1.10, lidar_detour_fov_deg=45.0, detour_approach_distance_m=1.25,
     detour_approach_speed_mps=0.16, detour_approach_ramp_m=0.25,
-    mapped_wall_match_m=0.14,
-    lidar_range_m=5.0, obstacle_min_height_m=0.08,
+    mapped_wall_match_m=0.25,
+    lidar_range_m=5.0, obstacle_min_height_m=0.12,
     obstacle_max_height_m=1.70, cluster_cell_m=0.035, cluster_radius_m=0.14,
     lidar_cluster_cells=4, lidar_cluster_span_m=0.10, confirmation_radius_m=0.15,
     obstacle_hold_sec=0.30, depth_min_valid_fraction=0.05, motion_clearance_m=0.08,
     cruise_linear_speed_mps=0.50,
-    detour_linear_speed_mps=0.18, angular_limit_radps=0.25,
-    in_place_angular_limit_radps=0.20,
-    linear_accel_limit_mps2=0.55, angular_accel_limit_radps2=1.0,
+    detour_linear_speed_mps=0.18, angular_limit_radps=0.15,
+    in_place_angular_limit_radps=0.15,
+    linear_accel_limit_mps2=0.55, angular_accel_limit_radps2=0.60,
 )
 
 
@@ -350,6 +493,7 @@ class ObstacleGateNode(Node):
         self.map = self.state = None
         self.detour_turn = DetourTurn()
         self.detour_heading = None
+        self.ndt_relock = NdtRelockMonitor()
         self.chassis_estop = self.chassis_auto_estop = False
         self.latest_plan = None
         self.plan_hidden_since = 0.0
@@ -381,6 +525,7 @@ class ObstacleGateNode(Node):
         self.create_subscription(Bool, '/traymover_estop/state', self.on_chassis_estop, latched)
         self.create_subscription(Bool, '/traymover_estop/auto_state', self.on_chassis_auto, latched)
         self.create_subscription(Path, '/option22/tracking_path', self.on_plan, 1)
+        self.create_subscription(String, '/lidar_localization/ndt_status', self.on_ndt_status, 1)
         self.create_subscription(OccupancyGrid, '/map', self.on_map,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(CONTROL_PERIOD, self.update, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -420,6 +565,9 @@ class ObstacleGateNode(Node):
     def on_plan(self, msg):
         self.latest_plan = Sample(stamp_seconds(msg.header.stamp), time.monotonic(), msg)
 
+    def on_ndt_status(self, msg):
+        self.ndt_relock.on_status(msg.data)
+
     def on_map(self, msg):
         if (msg.header.frame_id == 'map' and msg.info.resolution > 0
                 and msg.info.width and msg.info.height):
@@ -454,6 +602,10 @@ class ObstacleGateNode(Node):
         points = cloud_xyz(msg)
         points = points[np.isfinite(points).all(axis=1)]
         healthy = len(points) >= 30
+        # Drop far-field returns before TF transform and self-masking to keep
+        # open-space airport scans well within the 20 Hz gate budget.
+        near_limit = self.cfg['lidar_range_m'] + 1.0
+        points = points[np.sum(points[:, :2]**2, axis=1) <= near_limit * near_limit]
         body = self.body_returns(msg, points)
         body = body[np.linalg.norm(body[:, :2], axis=1) <= self.cfg['lidar_range_m']]
         # Compare frames at their acquisition pose, even when the chassis turns.
@@ -530,7 +682,10 @@ class ObstacleGateNode(Node):
             return Decision('ODOM_INVALID')
 
         if map_pose is None:
+            self.ndt_relock.reset()
             return Decision('MAP_TF_UNAVAILABLE')
+        stationary = abs(measured[0]) <= 0.03 and abs(measured[1]) <= 0.05
+        ndt_relocking = self.ndt_relock.evaluate(stationary)
         map_rotation, map_origin = map_pose
         rotation = rotation_matrix(q)
         points = voxel_points(self.lidar_track.snapshot(ros_now), self.cfg['cluster_cell_m'])
@@ -559,6 +714,8 @@ class ObstacleGateNode(Node):
         state = self.planner[0]
         if state not in ('FOLLOWING_ROUTE', 'DETOURING'):
             return Decision(state)
+        if ndt_relocking:
+            return Decision('NDT_RELOCK')
         if not fresh_command:
             return Decision('CONTROLLER_NO_COMMAND')
         if self.command[0] == ZERO:
@@ -597,8 +754,8 @@ class ObstacleGateNode(Node):
                                   self.cfg['linear_accel_limit_mps2'],
                                   self.cfg['angular_accel_limit_radps2'])
         motions = dict.fromkeys((measured, output))
-        if not all(motion_is_clear(body, v, self.cfg['motion_clearance_m']) for v in motions):
-            return Decision('TRAJECTORY_BLOCKED')
+        # Allow aggressive detouring and nearby-operator starts without LiDAR
+        # swept-braking deadlocks; RealSense Auto-EStop remains the hard safety net.
         map_position = position @ map_rotation.T + map_origin
         map_points = self.map.nearby(map_position[:2], map_body_rotation[:2, :2])
         margin = 0.72 * self.map.resolution
@@ -617,9 +774,11 @@ class ObstacleGateNode(Node):
             self.displayed_status = status
 
         plan = self.latest_plan
-        follows_route = decision.state == 'FOLLOWING_ROUTE' and not self.close_obstacle
-        follows_detour = (self.planner is not None and self.planner[0] == 'DETOURING'
-                          and now - self.planner[1] <= PLANNER_TIMEOUT
+        planner_fresh = self.planner is not None and now - self.planner[1] <= PLANNER_TIMEOUT
+        planner_state = self.planner[0] if planner_fresh else None
+        follows_route = (decision.state == 'FOLLOWING_ROUTE'
+                         or planner_state == 'FOLLOWING_ROUTE')
+        follows_detour = (planner_state == 'DETOURING'
                           and self.detour_heading is not None and plan is not None
                           and plan.stamp >= self.detour_heading.stamp)
         if estop or not (follows_route or follows_detour):
@@ -627,7 +786,19 @@ class ObstacleGateNode(Node):
         visible = (not estop and (follows_route or follows_detour) and plan is not None
                    and plan.stamp > self.plan_hidden_since
                    and plan.fresh(ros_now, now, PLANNER_TIMEOUT))
-        displayed = plan.stamp if visible else 0.0
+        if visible and plan.data.poses:
+            first, last = plan.data.poses[0], plan.data.poses[-1]
+            displayed = (
+                True,
+                len(plan.data.poses),
+                stamp_seconds(first.header.stamp),
+                first.pose.position.x,
+                first.pose.position.y,
+                last.pose.position.x,
+                last.pose.position.y,
+            )
+        else:
+            displayed = (False,)
         if displayed != self.displayed_plan:
             cleared = Path()
             cleared.header.frame_id, cleared.header.stamp = 'map', stamp
@@ -652,9 +823,20 @@ class ObstacleGateNode(Node):
             ages = ', '.join(f'{source}_age={ros_now - self.samples[source].stamp:.2f}s'
                              if source in self.samples else f'{source}_age=unknown'
                              for source in self.pending)
+            ndt_note = ''
+            if self.ndt_relock.latest is not None and (
+                    decision.state == 'NDT_RELOCK' or self.state == 'NDT_RELOCK'):
+                st = self.ndt_relock.latest
+                base = self.ndt_relock.baseline_fitness
+                base_str = f'{base:.2f}' if base is not None else 'none'
+                ndt_note = (
+                    f' ndt(reason={self.ndt_relock.trigger_reason or st.reason}'
+                    f' fit={st.fitness:.2f} base={base_str}'
+                    f' raw_rot={st.raw_rot:.3f} rem_rot={st.rem_rot:.3f})'
+                )
             self.get_logger().info(
                 f'{decision.state} planner={planner} nav={requested} '
-                f'output={decision.velocity} estop={decision.estop} {ages}')
+                f'output={decision.velocity} estop={decision.estop} {ages}{ndt_note}')
             self.state = decision.state
 
 

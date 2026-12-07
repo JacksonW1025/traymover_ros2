@@ -376,7 +376,7 @@ prompt_auto_estop() {
 action_start_auto_estop() {
     [ "${AUTO_ESTOP_ENABLED}" = "true" ] || return 0
     spawn_in_terminal "traymover: automatic estop" \
-        "ros2 launch traymover_robot_safety traymover_auto_estop.launch.py"
+        "ros2 launch traymover_robot_safety traymover_auto_estop.launch.py start_realsense_driver:=${1:-true}"
 }
 
 action_test_auto_estop() {
@@ -1072,8 +1072,7 @@ action_start_nav_lidar_realsense_obstacle() {
     local realsense_scan_topic="/scan_realsense"
 
     cat <<EOF
-[traymover] Option 16 expects RealSense camera driver to be running unless
-[traymover] start_realsense_driver:=true is passed manually to the launch file.
+[traymover] Option 16 starts one RealSense driver for the depth scan and optional Auto EStop.
 [traymover] RealSense depth topic default      : ${realsense_depth_topic}
 [traymover] RealSense camera_info topic default: ${realsense_info_topic}
 [traymover] RealSense scan output             : ${realsense_scan_topic}
@@ -1083,7 +1082,7 @@ EOF
     spawn_in_terminal "traymover: chassis_serial" \
         "ros2 launch turn_on_traymover_robot base_serial.launch.py odom_source_mode:=none auto_estop_enabled:=${AUTO_ESTOP_ENABLED}"
     action_start_estop_keyboard
-    action_start_auto_estop
+    action_start_auto_estop false
 
     echo "[traymover] Starting LiDAR driver (option 16 navigation publishes obstacle /scan) ..."
     spawn_in_terminal "traymover: lidar" \
@@ -1094,6 +1093,7 @@ EOF
     echo "[traymover] Starting LiDAR + RealSense obstacle nav stack with pcd_path=${pcd_path} map=${runtime_map_yaml} ..."
     spawn_in_terminal "traymover: obstacle_nav_stack" \
         "ros2 launch traymover_robot_nav traymover_nav_lidar_realsense_obstacle.launch.py ${rviz_arg} \
+            start_realsense_driver:=true \
             pcd_path:='${pcd_path}' \
             map:='${runtime_map_yaml}' \
             realsense_depth_topic:='${realsense_depth_topic}' \

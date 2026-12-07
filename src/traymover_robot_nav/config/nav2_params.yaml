@@ -58,7 +58,7 @@ controller_server:
       yaw_goal_tolerance: 0.30
 
     FollowPath:
-      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      plugin: "traymover_robot_nav::StraightTrackingController"
       # Option 10 linear speeds are 2.5x the original 0.14 / 0.06 m/s
       # baseline. Keep rotate-to-heading angular speed unchanged below.
       desired_linear_vel: 0.35
@@ -154,7 +154,7 @@ planner_server:
     use_sim_time: False
     planner_plugins: ["GridBased"]
     GridBased:
-      plugin: "nav2_navfn_planner/NavfnPlanner"
+      plugin: "traymover_robot_nav::StraightLinePlanner"
       tolerance: 0.50
       use_astar: false
       allow_unknown: true

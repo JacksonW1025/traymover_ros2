@@ -58,7 +58,7 @@ controller_server:
       yaw_goal_tolerance: 0.30
 
     FollowPath:
-      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      plugin: "traymover_robot_nav::StraightTrackingController"
       desired_linear_vel: 0.28
       min_approach_linear_velocity: 0.12
       approach_velocity_scaling_dist: 0.6
@@ -152,7 +152,7 @@ planner_server:
     use_sim_time: False
     planner_plugins: ["GridBased"]
     GridBased:
-      plugin: "nav2_navfn_planner/NavfnPlanner"
+      plugin: "traymover_robot_nav::StraightLinePlanner"
       tolerance: 0.50
       use_astar: false
       allow_unknown: true

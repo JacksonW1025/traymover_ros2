@@ -1,11 +1,21 @@
 import os
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch.substitutions import LaunchConfiguration, SubstitutionFailure
+from launch_ros.substitutions import ExecutableInPackage
+
+
+def validate_ekf(context):
+    try:
+        ExecutableInPackage(package='robot_localization', executable='ekf_node').perform(context)
+    except (PackageNotFoundError, SubstitutionFailure) as exc:
+        raise RuntimeError(
+            'use_ekf requires robot_localization/ekf_node. '
+            'Install ros-humble-robot-localization and source the ROS environment.'
+        ) from exc
 
 
 def generate_launch_description():
@@ -101,6 +111,7 @@ def generate_launch_description():
             default_value=os.path.join(config_dir, 'traymover_robot.yaml'),
             description='Traymover base driver parameter file.',
         ),
+        OpaqueFunction(function=validate_ekf, condition=IfCondition(use_ekf)),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 os.path.join(description_launch_dir, 'description.launch.py')),

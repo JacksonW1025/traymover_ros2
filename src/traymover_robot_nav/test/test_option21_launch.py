@@ -141,13 +141,18 @@ def test_option21_navigation_and_ndt_tuning(monkeypatch, tmp_path):
         controller = baseline['controller_server']['ros__parameters']
         assert controller['odom_topic'] == '/odom'
         controller['FollowPath'].update(
-            max_angular_accel=4.4, rotate_to_heading_angular_vel=0.25)
+            desired_linear_vel=0.5, max_angular_accel=4.4, rotate_to_heading_angular_vel=0.25)
         assert yaml.safe_load(generated_nav.read_text()) == baseline
 
         baseline = yaml.safe_load((PKG / 'config/localization.yaml').read_text())
         baseline['/**']['ros__parameters'].update(
-            score_threshold=0.5, ndt_align_interval_s=1.0, auto_correction_max_step_rotation=0.04)
-        assert yaml.safe_load(generated_ndt.read_text()) == baseline
+            ndt_align_interval_s=0.35, ndt_num_threads=6, ndt_max_iterations=30,
+            map_odom_smoothing=0.45, auto_correction_confirmations=3,
+            auto_correction_max_step_translation=0.10, auto_correction_max_step_rotation=0.08)
+        generated_ndt_params = yaml.safe_load(generated_ndt.read_text())
+        assert generated_ndt_params == baseline
+        assert generated_ndt_params['/**']['ros__parameters']['score_threshold'] == 60.0
+        assert generated_ndt_params['/**']['ros__parameters']['map_odom_smoothing'] == 0.45
     finally:
         generated_nav.unlink()
         generated_ndt.unlink()

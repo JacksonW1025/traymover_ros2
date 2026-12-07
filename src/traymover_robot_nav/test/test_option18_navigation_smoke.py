@@ -36,12 +36,19 @@ def load_module(name, path):
     return module
 
 
-@pytest.mark.parametrize('startup', ['immediate', 'delayed_localization', 'shutdown_waiting'])
+@pytest.mark.parametrize('startup', [
+    'immediate', 'obstacle', 'delayed_localization', 'shutdown_waiting',
+])
 def test_public_goal_plans_and_produces_velocity_with_real_nav2(tmp_path, monkeypatch, startup):
     launch = load_module('smoke_option18_launch', PKG / 'launch' /
                          'traymover_nav_lidar_realsense_detour.launch.py')
     proxy_module = load_module('smoke_detour_goal_proxy', PKG / 'scripts' / 'detour_goal_proxy.py')
-    (tmp_path / 'map.pgm').write_bytes(b'P5\n200 200\n255\n' + bytes([254]) * 40000)
+    pixels = bytearray([254]) * 40000
+    if startup == 'obstacle':
+        # Occupied rectangle from x=0.8 to 1.2 and y=-0.4 to 0.4.
+        for row in range(92, 108):
+            pixels[row * 200 + 116:row * 200 + 124] = bytes(8)
+    (tmp_path / 'map.pgm').write_bytes(b'P5\n200 200\n255\n' + pixels)
     map_path = tmp_path / 'map.yaml'
     map_path.write_text(yaml.safe_dump(dict(
         image='map.pgm', resolution=0.05, origin=[-5.0, -5.0, 0.0],
@@ -69,7 +76,7 @@ def test_public_goal_plans_and_produces_velocity_with_real_nav2(tmp_path, monkey
     map_tf = TransformStamped()
     map_tf.header.frame_id, map_tf.child_frame_id = 'map', 'odom'
     map_tf.transform.rotation.w = 1.0
-    if startup == 'immediate':
+    if startup in ('immediate', 'obstacle'):
         static_tf.sendTransform(map_tf)
     odometry = node.create_publisher(Odometry, '/odom', 10)
     robot_pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
@@ -128,7 +135,7 @@ def test_public_goal_plans_and_produces_velocity_with_real_nav2(tmp_path, monkey
         start('traymover_robot_nav', 'option18_lifecycle_manager', [
             '-p', 'autostart:=true', '-p', f'node_names:=[{", ".join(names)}]',
             '-p', 'bond_timeout:=4.0'])
-        if startup != 'immediate':
+        if startup in ('delayed_localization', 'shutdown_waiting'):
             # RViz needs the active map while the operator is still deciding
             # where to set the initial pose. Do not publish localization yet.
             state_client = node.create_client(GetState, '/map_server/get_state')
@@ -172,14 +179,28 @@ def test_public_goal_plans_and_produces_velocity_with_real_nav2(tmp_path, monkey
         until(client.server_is_ready)
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
-        goal.pose.pose.position.x = 1.5
-        goal.pose.pose.orientation.w = 1.0
+        goal.pose.pose.position.x = 2.7 if startup == 'obstacle' else 1.5
+        goal.pose.pose.position.y = 0.37 if startup == 'immediate' else 0.0
+        goal.pose.pose.orientation.z = math.sin(0.15)
+        goal.pose.pose.orientation.w = math.cos(0.15)
         accepted = client.send_goal_async(goal)
         until(accepted.done)
         handle = accepted.result()
         assert handle.accepted
-        until(lambda: proxy.motion_authorized and any(path.poses for path in plans)
-              and any(twist.linear.x > 0.0 for twist in velocities))
+        until(lambda: proxy.motion_authorized and any(path.poses for path in plans))
+        path = next(path for path in plans if path.poses)
+        points = [pose.pose.position for pose in path.poses]
+        assert points[-1] == goal.pose.pose.position
+        assert path.poses[-1].pose.orientation == goal.pose.pose.orientation
+        if startup == 'obstacle':
+            assert min(math.hypot(max(0.8 - p.x, p.x - 1.2, 0.0),
+                                  max(abs(p.y) - 0.4, 0.0)) for p in points) >= 0.50
+        else:
+            until(lambda: any(twist.linear.x > 0.0 for twist in velocities))
+            dx, dy = points[-1].x - points[0].x, points[-1].y - points[0].y
+            assert len(points) > 20
+            for p in points:
+                assert abs(dx * (p.y - points[0].y) - dy * (p.x - points[0].x)) < 1e-8
         if startup == 'immediate':
             # Core tests integrate the measured forward segment. Here the real
             # Nav2 backend sees its resulting displaced pose and must compute

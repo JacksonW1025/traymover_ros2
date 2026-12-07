@@ -96,8 +96,10 @@ def generate_launch_description():
                 launch_arguments={
                     'enable_depth': 'true',
                     'enable_color': 'false',
+                    'depth_module.depth_profile': '640x480x15',
                     'align_depth.enable': 'false',
                     'pointcloud.enable': 'false',
+                    'enable_sync': 'false',
                 }.items(),
             )
         ]
