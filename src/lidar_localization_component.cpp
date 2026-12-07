@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <boost/pointer_cast.hpp>
 #include <chrono>
+#include <cstdio>
 #include <limits>
 #include <pcl/PCLPointCloud2.h>
 #include <pcl/io/pcd_io.h>
@@ -218,6 +219,7 @@ CallbackReturn PCLLocalization::on_activate(const rclcpp_lifecycle::State &)
   path_pub_->on_activate();
   initial_map_pub_->on_activate();
   ndt_aligned_scan_pub_->on_activate();
+  ndt_status_pub_->on_activate();
 
   if (set_initial_pose_) {
     auto msg = std::make_shared<geometry_msgs::msg::PoseWithCovarianceStamped>();
@@ -308,6 +310,7 @@ CallbackReturn PCLLocalization::on_deactivate(const rclcpp_lifecycle::State &)
   path_pub_->on_deactivate();
   initial_map_pub_->on_deactivate();
   ndt_aligned_scan_pub_->on_deactivate();
+  ndt_status_pub_->on_deactivate();
 
   if (tf_rebroadcast_timer_) {
     tf_rebroadcast_timer_->cancel();
@@ -351,6 +354,7 @@ CallbackReturn PCLLocalization::on_cleanup(const rclcpp_lifecycle::State &)
   initial_pose_sub_.reset();
   initial_map_pub_.reset();
   ndt_aligned_scan_pub_.reset();
+  ndt_status_pub_.reset();
   path_pub_.reset();
   pose_pub_.reset();
   odom_sub_.reset();
@@ -528,6 +532,10 @@ void PCLLocalization::initializePubSub()
   ndt_aligned_scan_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
     "ndt_aligned_scan",
     rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+
+  ndt_status_pub_ = create_publisher<std_msgs::msg::String>(
+    "lidar_localization/ndt_status",
+    rclcpp::QoS(rclcpp::KeepLast(1)).reliable());
 
   initial_pose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
     "initialpose", rclcpp::SystemDefaultsQoS(),
@@ -1149,11 +1157,13 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
 
   if (!has_converged) {
     RCLCPP_WARN(get_logger(), "NDT didn't converge, %s", rejected_tf_status());
+    publishNdtStatus(false, now_s, -1.0, 0.0, 0.0, 0.0, 0.0, "not_converged");
     broadcast_last_good();
     return;
   }
   if (!final_transformation.allFinite()) {
     RCLCPP_WARN(get_logger(), "NDT returned a non-finite transform, %s", rejected_tf_status());
+    publishNdtStatus(false, now_s, -1.0, 0.0, 0.0, 0.0, 0.0, "non_finite");
     broadcast_last_good();
     return;
   }
@@ -1172,6 +1182,10 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
       fitness_score, weighted_fitness, align_ms, fitness_ms, scores.searches);
   }
   if (!std::isfinite(fitness_score) || fitness_score > score_threshold_) {
+    const Eigen::Affine3d init_aff(init_guess.cast<double>());
+    const Eigen::Affine3d cand_aff(final_transformation.cast<double>());
+    const double rej_trans = (cand_aff.translation() - init_aff.translation()).norm();
+    const double rej_rot = lidar_localization::rotationDistance(init_aff, cand_aff);
     RCLCPP_WARN(
       get_logger(),
       "Fitness %.3f > %.3f, %s; init=[%.2f, %.2f, %.2f, yaw=%.3f] "
@@ -1180,6 +1194,8 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
       init_guess(0, 3), init_guess(1, 3), init_guess(2, 3), yaw_from_matrix(init_guess),
       final_transformation(0, 3), final_transformation(1, 3), final_transformation(2, 3),
       yaw_from_matrix(final_transformation));
+    publishNdtStatus(false, now_s, fitness_score, rej_trans, rej_rot, rej_trans, rej_rot,
+      "fitness_exceeded");
     broadcast_last_good();
     return;
   }
@@ -1230,7 +1246,13 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
       Eigen::Affine3d(final_transformation.cast<double>()),
       auto_correction_policy_.max_translation, auto_correction_policy_.max_rotation))
   {
+    const Eigen::Affine3d init_aff(init_guess.cast<double>());
+    const Eigen::Affine3d cand_aff(final_transformation.cast<double>());
+    const double rej_trans = (cand_aff.translation() - init_aff.translation()).norm();
+    const double rej_rot = lidar_localization::rotationDistance(init_aff, cand_aff);
     RCLCPP_WARN(get_logger(), "NDT auto correction: raw candidate exceeds absolute 3D bounds");
+    publishNdtStatus(false, now_s, fitness_score, rej_trans, rej_rot, rej_trans, rej_rot,
+      "raw_bounds");
     broadcast_last_good();
     return;
   }
@@ -1266,6 +1288,7 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
         *registration_->getSearchMethodTarget()).baseline;
       if (!std::isfinite(fitness_score) || fitness_score > score_threshold_) {
         RCLCPP_WARN(get_logger(), "NDT auto correction: projected pose fails baseline fitness");
+        publishNdtStatus(false, now_s, fitness_score, 0.0, 0.0, 0.0, 0.0, "planar_fitness");
         broadcast_last_good();
         return;
       }
@@ -1320,30 +1343,63 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
   // downstream sees small, continuous corrections instead of occasional
   // instantaneous jumps from a slightly misaligned NDT lock.
   Eigen::Affine3d map_to_odom_final;
+  double status_raw_trans = 0.0;
+  double status_raw_rot = 0.0;
+  double status_rem_trans = 0.0;
+  double status_rem_rot = 0.0;
   if (auto_correction_enabled_ && have_good_pose_ && !ndt_bootstrap_pending_) {
     const Eigen::Affine3d prediction(init_guess.cast<double>());
     const Eigen::Affine3d published(last_good_map_to_odom_.cast<double>());
+    status_raw_trans = (map_to_base_affine.translation() - prediction.translation()).norm();
+    status_raw_rot = lidar_localization::rotationDistance(prediction, map_to_base_affine);
+    const double pub_trans =
+      (map_to_base_affine.translation() - (published * odom_at_scan).translation()).norm();
+    const double pub_rot =
+      lidar_localization::rotationDistance(published * odom_at_scan, map_to_base_affine);
     if (!lidar_localization::withinCorrection(prediction, map_to_base_affine,
       auto_correction_policy_.max_translation, auto_correction_policy_.max_rotation) ||
       !lidar_localization::withinCorrection(published * odom_at_scan, map_to_base_affine,
       auto_correction_policy_.max_translation, auto_correction_policy_.max_rotation))
     {
       RCLCPP_WARN(get_logger(), "NDT auto correction: correction outside recovery range");
+      publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+        pub_trans, pub_rot, "outside_recovery");
       broadcast_last_good();
       return;
     }
     const bool large_correction = !lidar_localization::withinCorrection(
       prediction, map_to_base_affine, max_pose_jump_translation_, max_pose_jump_rotation_);
-    if (large_correction) {
-      const double initial_fitness = lidar_localization::evaluateWeightedFitness(
+    // Reject medium rotational/translational steps that worsen baseline fitness
+    // relative to the odometry prediction (e.g. a pedestrian/turn dragging NDT
+    // into a skewed local minimum while fitness stays below score_threshold_).
+    const bool check_initial_fitness =
+      large_correction || status_raw_rot > 0.05 || status_raw_trans > 0.12;
+    double initial_fitness = std::numeric_limits<double>::quiet_NaN();
+    if (check_initial_fitness) {
+      initial_fitness = lidar_localization::evaluateWeightedFitness(
         scoring_cloud, baseline_weights, weighted_weights, init_guess,
         *registration_->getSearchMethodTarget()).baseline;
+    }
+    if (!large_correction && check_initial_fitness &&
+      (!std::isfinite(initial_fitness) || fitness_score > initial_fitness * 1.05 + 1.0e-6))
+    {
+      RCLCPP_WARN(get_logger(), "NDT auto correction: candidate degrades fitness "
+        "initial=%.6f candidate=%.6f translation=%.3f rotation=%.3f",
+        initial_fitness, fitness_score, status_raw_trans, status_raw_rot);
+      publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+        pub_trans, pub_rot, "degrades_fitness");
+      broadcast_last_good();
+      return;
+    }
+    if (large_correction) {
       const double improvement = initial_fitness - fitness_score;
       if (!std::isfinite(initial_fitness) || improvement <= 1.0e-9 ||
         improvement < auto_correction_policy_.min_improvement * initial_fitness)
       {
         RCLCPP_WARN(get_logger(), "NDT auto correction: insufficient improvement "
           "initial=%.6f candidate=%.6f", initial_fitness, fitness_score);
+        publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+          pub_trans, pub_rot, "insufficient_improvement");
         broadcast_last_good();
         return;
       }
@@ -1353,10 +1409,10 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
       RCLCPP_INFO(get_logger(), "NDT auto correction: evidence=%d/%d "
         "initial=%.6f candidate=%.6f translation=%.3f rotation=%.3f",
         correction_evidence_.count, auto_correction_policy_.confirmations,
-        initial_fitness, fitness_score,
-        (map_to_base_affine.translation() - prediction.translation()).norm(),
-        lidar_localization::rotationDistance(prediction, map_to_base_affine));
+        initial_fitness, fitness_score, status_raw_trans, status_raw_rot);
       if (!confirmed) {
+        publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+          pub_trans, pub_rot, "confirming");
         broadcast_last_good();
         return;
       }
@@ -1375,6 +1431,8 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
         correction_evidence_.reset();
         RCLCPP_WARN(get_logger(), "NDT auto correction: application odom time gap %.2fs; "
           "discarding stale candidate", application_delay);
+        publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+          pub_trans, pub_rot, "stale_odom");
         broadcast_last_good();
         return;
       }
@@ -1387,6 +1445,8 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
     } catch (tf2::TransformException & ex) {
       correction_evidence_.reset();
       RCLCPP_WARN(get_logger(), "NDT auto correction: latest odom unavailable: %s", ex.what());
+      publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+        pub_trans, pub_rot, "odom_unavailable");
       broadcast_last_good();
       return;
     }
@@ -1396,6 +1456,8 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
     {
       correction_evidence_.reset();
       RCLCPP_WARN(get_logger(), "NDT auto correction: current-pose correction outside recovery range");
+      publishNdtStatus(false, now_s, fitness_score, status_raw_trans, status_raw_rot,
+        pub_trans, pub_rot, "outside_current_recovery");
       broadcast_last_good();
       return;
     }
@@ -1405,12 +1467,13 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
     const Eigen::Affine3d before = published * odom_at_application;
     const Eigen::Affine3d applied = map_to_odom_final * odom_at_application;
     const Eigen::Affine3d target = map_to_odom_new * odom_at_application;
+    status_rem_trans = (target.translation() - applied.translation()).norm();
+    status_rem_rot = lidar_localization::rotationDistance(applied, target);
     RCLCPP_INFO(get_logger(), "NDT auto correction: applied translation=%.3f rotation=%.3f "
       "remaining_translation=%.3f remaining_rotation=%.3f",
       (applied.translation() - before.translation()).norm(),
       lidar_localization::rotationDistance(before, applied),
-      (target.translation() - applied.translation()).norm(),
-      lidar_localization::rotationDistance(applied, target));
+      status_rem_trans, status_rem_rot);
     correction_evidence_.reset();
   } else if (!have_good_pose_ || map_odom_smoothing_ >= 1.0) {
     map_to_odom_final = map_to_odom_new;
@@ -1428,6 +1491,7 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
     map_to_odom_final.linear() = q_blend.toRotationMatrix();
   }
 
+  const bool was_bootstrap = ndt_bootstrap_pending_ || !have_good_pose_;
   if (auto_correction_enabled_) {
     auto_prediction_map_odom_ = map_to_odom_new;
     // Pose/path describe the applied correction, while aligned_scan remains
@@ -1471,6 +1535,10 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
     last_good_map_to_odom_(1, 3),
     last_good_map_to_odom_(2, 3),
     map_odom_yaw);
+
+  publishNdtStatus(
+    true, now_s, fitness_score, status_raw_trans, status_raw_rot,
+    status_rem_trans, status_rem_rot, was_bootstrap ? "bootstrap" : "ok");
 
   broadcast_last_good();
 
@@ -1545,4 +1613,30 @@ void PCLLocalization::timerPublishPose()
     
     broadcaster_.sendTransform(map_to_odom_stamped);
   }
+}
+
+void PCLLocalization::publishNdtStatus(
+  bool aligned, double stamp_s, double fitness,
+  double raw_trans, double raw_rot, double rem_trans, double rem_rot,
+  const char * reason)
+{
+  if (!ndt_status_pub_ || !ndt_status_pub_->is_activated()) {
+    return;
+  }
+  char buffer[256];
+  std::snprintf(
+    buffer, sizeof(buffer),
+    "{\"aligned\":%d,\"stamp\":%.3f,\"fitness\":%.4f,"
+    "\"raw_trans\":%.4f,\"raw_rot\":%.4f,\"rem_trans\":%.4f,\"rem_rot\":%.4f,"
+    "\"reason\":\"%s\"}",
+    aligned ? 1 : 0, stamp_s,
+    std::isfinite(fitness) ? fitness : -1.0,
+    std::isfinite(raw_trans) ? raw_trans : 0.0,
+    std::isfinite(raw_rot) ? raw_rot : 0.0,
+    std::isfinite(rem_trans) ? rem_trans : 0.0,
+    std::isfinite(rem_rot) ? rem_rot : 0.0,
+    reason ? reason : "");
+  std_msgs::msg::String msg;
+  msg.data = buffer;
+  ndt_status_pub_->publish(msg);
 }

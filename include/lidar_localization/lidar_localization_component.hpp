@@ -28,6 +28,7 @@
 #include "sensor_msgs/msg/imu.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "std_msgs/msg/string.hpp"
 
 #include <pclomp/ndt_omp.h>
 #include <pclomp/ndt_omp_impl.hpp>
@@ -85,6 +86,8 @@ public:
     initial_map_pub_;
   rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr
     ndt_aligned_scan_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr
+    ndt_status_pub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::ConstSharedPtr
     map_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::ConstSharedPtr
@@ -230,4 +233,8 @@ public:
 
   rclcpp::TimerBase::SharedPtr pose_publish_timer_;
   void timerPublishPose();
+  void publishNdtStatus(
+    bool aligned, double stamp_s, double fitness,
+    double raw_trans, double raw_rot, double rem_trans, double rem_rot,
+    const char * reason);
 };

@@ -223,6 +223,11 @@ bool componentTests()
     std::abs(h.appliedX() - 0.8) < 1e-5,
     "bootstrap accepts its separate larger envelope immediately without tracking confirmation");
   h.bootstrap();
+  h.scan(pose(0, 0, 0, 0.08), pose());
+  ok &= expect(near(h.node->last_good_map_to_odom_, pose()) &&
+    (h.node->auto_prediction_map_odom_.matrix() - pose().matrix()).norm() < 1e-6,
+    "medium rotational candidate that degrades baseline fitness is rejected");
+  h.bootstrap();
   h.scan(pose(0.8), pose(0.8));
   h.scan(pose(0.8), pose(0.8));
   ok &= expect(std::abs(h.appliedX()) < 1e-6 && h.node->correction_evidence_.count == 2,
