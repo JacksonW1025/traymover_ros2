@@ -169,3 +169,82 @@ def test_plane_tolerates_shallow_lower_returns():
     lower[:, 2] -= 0.20
     plane, _ = pcd2pgm.fit_ground_plane(np.concatenate((ground, lower)))
     assert np.max(np.abs(pcd2pgm.height_above_plane(ground, plane))) < 0.05
+
+
+def test_plane_cli_writes_private_metadata_and_cache_roundtrips(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import sys
+    import yaml
+
+    ground = tilted_cloud()
+    obstacles = ground[::10].copy()
+    obstacles[:, 2] += 1.0
+    points = np.concatenate((ground, obstacles))
+    cloud = pcd2pgm.o3d.geometry.PointCloud()
+    cloud.points = pcd2pgm.o3d.utility.Vector3dVector(points)
+    source = tmp_path / 'sample.pcd'
+    assert pcd2pgm.o3d.io.write_point_cloud(str(source), cloud)
+
+    runtime_prefix = tmp_path / 'runtime' / 'sample_option22_2d'
+    runtime_prefix.parent.mkdir(parents=True)
+    meta_out = tmp_path / 'runtime' / 'sample_option22_2d.meta.json'
+    monkeypatch.setattr(sys, 'argv', [
+        str(MODULE_PATH), '--pcd', str(source), '--out', str(runtime_prefix),
+        '--meta-out', str(meta_out), '--z-reference', 'plane',
+        '--resolution', '0.5', '--z-min', '0.17', '--z-max', '2.20',
+        '--min-points', '1', '--dilate', '0', '--min-region-cells', '1',
+        '--observed-ground-only',
+    ])
+    pcd2pgm.main()
+
+    meta = json.loads(meta_out.read_text(encoding='utf-8'))
+    assert meta['z_reference'] == 'plane'
+    assert meta['ground_plane']['tilt_deg'] > 2.0
+    assert len(meta['ground_plane']['coefficients']) == 3
+
+    cache_script = Path(__file__).resolve().parents[1] / 'scripts' / 'map_2d_cache.py'
+    cache_dir = tmp_path / 'cache'
+    common = [
+        '--pcd', str(source), '--cache-dir', str(cache_dir), '--profile', 'option22',
+        '--resolution', '0.5', '--z-min', '0.17', '--z-max', '2.20',
+        '--min-points', '1', '--dilate', '0', '--min-region-cells', '1',
+        '--observed-ground-only',
+    ]
+    save_res = subprocess.run(
+        [sys.executable, str(cache_script), 'save', *common,
+         '--runtime-prefix', str(runtime_prefix), '--z-reference', 'plane',
+         '--meta-in', str(meta_out)],
+        check=True, text=True, capture_output=True,
+    )
+    assert 'ground_tilt=' in save_res.stdout
+
+    restored_prefix = tmp_path / 'restored' / 'sample_option22_2d'
+    lookup_res = subprocess.run(
+        [sys.executable, str(cache_script), 'lookup', *common,
+         '--runtime-prefix', str(restored_prefix)],
+        check=True, text=True, capture_output=True,
+    )
+    assert 'z_reference=plane' in lookup_res.stdout
+    assert restored_prefix.with_suffix('.pgm').is_file()
+    restored_yaml = yaml.safe_load(restored_prefix.with_suffix('.yaml').read_text())
+    assert restored_yaml['image'] == 'sample_option22_2d.pgm'
+
+    # Different profile must not collide.
+    std_lookup = subprocess.run(
+        [sys.executable, str(cache_script), 'lookup',
+         '--pcd', str(source), '--cache-dir', str(cache_dir), '--profile', 'standard',
+         '--resolution', '0.5', '--z-min', '0.17', '--z-max', '2.20',
+         '--min-points', '1', '--dilate', '0', '--min-region-cells', '1'],
+        text=True, capture_output=True,
+    )
+    assert std_lookup.returncode != 0
+
+    # Modifying the PCD invalidates the cache.
+    source.write_bytes(source.read_bytes() + b'\n')
+    stale_lookup = subprocess.run(
+        [sys.executable, str(cache_script), 'lookup', *common, '--check-only'],
+        text=True, capture_output=True,
+    )
+    assert stale_lookup.returncode != 0
+    assert 'source PCD file has changed' in stale_lookup.stderr

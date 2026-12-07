@@ -27,15 +27,17 @@ def generate_launch_description():
     )
     # Keep localization.yaml's score_threshold (60.0) so open airport maps
     # whose valid matches have fitness ~25-40 can initialize like option 10.
-    # Run NDT faster (~3 Hz, 6 threads, 30 max iterations) and restore the
-    # 0.08 rad rotation step so yaw corrections outpace STM32 wheel slip
-    # during detour turns instead of lagging 20-30 deg behind.
+    # With IMU gyro yaw fusion handling turns and large high-altitude PCDs
+    # (11M+ target points), 2 Hz / 4 threads / 0.20 m source voxel keeps CPU
+    # peaks low for TF and obstacle-gate callbacks while retaining the 0.08 rad
+    # rotation step and 0.45 smoothing for quick convergence.
     stm32_localization_params = RewrittenYaml(
         source_file=os.path.join(nav, 'config', 'localization.yaml'),
         param_rewrites={
-            'ndt_align_interval_s': '0.35',
-            'ndt_num_threads': '6',
+            'ndt_align_interval_s': '0.5',
+            'ndt_num_threads': '4',
             'ndt_max_iterations': '30',
+            'voxel_leaf_size': '0.20',
             'map_odom_smoothing': '0.45',
             'auto_correction_confirmations': '3',
             'auto_correction_max_step_translation': '0.10',

@@ -13,4 +13,25 @@
       Read-only Option 20 readiness, command gate and health reasons with timeout detection.
     </description>
   </class>
+  <class name="traymover_robot_safety/Option22CameraPanel"
+         type="traymover_robot_safety::Option22CameraPanel"
+         base_class_type="rviz_common::Panel">
+    <description>
+      Read-only live RealSense RGB image preview panel docked below EStop for Option 22.
+    </description>
+  </class>
+  <class name="traymover_robot_safety/Option22LidarPanel"
+         type="traymover_robot_safety::Option22LidarPanel"
+         base_class_type="rviz_common::Panel">
+    <description>
+      Read-only live LiDAR point cloud preview panel docked below the map for Option 22.
+    </description>
+  </class>
+  <class name="traymover_robot_safety/Option22MapFollowPanel"
+         type="traymover_robot_safety::Option22MapFollowPanel"
+         base_class_type="rviz_common::Panel">
+    <description>
+      UI-only RViz camera follow toggle that locks or releases the map view centered on base_link.
+    </description>
+  </class>
 </library>

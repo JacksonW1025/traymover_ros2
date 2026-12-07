@@ -785,34 +785,61 @@ action_start_nav() {
     pcd_path="${pcds[$((pick-1))]}"
     echo "[traymover] Selected: ${pcd_path}"
 
-    local ground_fit_opt z_reference="floor"
-    while true; do
-        if ! read -r -p "Enable ground-plane fitting for 2D map? [y/N]: " ground_fit_opt; then
-            echo "[traymover] Input ended. Aborting nav startup."
-            return 1
-        fi
-        case "${ground_fit_opt,,}" in
-            y|yes) z_reference="plane"; break ;;
-            n|no|"") break ;;
-            *) echo "[traymover] Please enter y or n (Enter = n)." ;;
-        esac
-    done
-    echo "[traymover] Ground reference for this run: ${z_reference}"
-
-    # Always regenerate the 2D map from the selected PCD. Allowing a stale
-    # traymover_2d.yaml to survive across runs makes Nav2's static map and the
-    # PCD used by NDT diverge, which in turn shifts RViz 2D Pose Estimate away
-    # from the 3D map and makes straight-ahead goals appear "behind" the robot.
-    mkdir -p "${NAV_RUNTIME_DIR}"
-    local runtime_name runtime_prefix runtime_map_yaml
+    local runtime_name runtime_prefix runtime_map_yaml runtime_meta_json
+    local map_cache_dir="${TRAYMOVER_2D_MAP_CACHE_DIR:-${FASTLIO_PCD_DIR}/2d_cache}"
+    local map_profile="standard"
     runtime_name="$(basename "${pcd_path}" .pcd)"
     local -a map_options=()
     if [ "${nav_option}" = 22 ]; then
+        map_profile="option22"
         runtime_name="${runtime_name}_option22"
         map_options+=(--observed-ground-only)
     fi
     runtime_prefix="${NAV_RUNTIME_DIR}/${runtime_name}_2d"
     runtime_map_yaml="${runtime_prefix}.yaml"
+    runtime_meta_json="${runtime_prefix}.meta.json"
+
+    local map_cache_hit="false" map_cache_info="" map_cache_yaml="" map_cache_summary=""
+    local ground_fit_opt z_reference="floor"
+    if map_cache_info="$(python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" lookup \
+            --pcd "${pcd_path}" \
+            --cache-dir "${map_cache_dir}" \
+            --profile "${map_profile}" \
+            --check-only \
+            --resolution 0.05 \
+            --z-min "${NAV_PGM_Z_MIN}" \
+            --z-max "${NAV_PGM_Z_MAX}" \
+            --min-points "${NAV_PGM_MIN_POINTS}" \
+            --dilate "${NAV_PGM_DILATE}" \
+            --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}" "${map_options[@]}")"; then
+        map_cache_hit="true"
+        while IFS='=' read -r cache_key cache_val; do
+            case "${cache_key}" in
+                z_reference) z_reference="${cache_val}" ;;
+                cache_yaml) map_cache_yaml="${cache_val}" ;;
+                summary) map_cache_summary="${cache_val}" ;;
+            esac
+        done <<< "${map_cache_info}"
+        echo "[traymover] Found saved 2D map for $(basename "${pcd_path}") (${map_cache_summary})."
+    else
+        echo "[traymover] No saved 2D map found for $(basename "${pcd_path}") (profile=${map_profile})."
+        while true; do
+            if ! read -r -p "Enable ground-plane fitting for 2D map? [y/N]: " ground_fit_opt; then
+                echo "[traymover] Input ended. Aborting nav startup."
+                return 1
+            fi
+            case "${ground_fit_opt,,}" in
+                y|yes) z_reference="plane"; break ;;
+                n|no|"") break ;;
+                *) echo "[traymover] Please enter y or n (Enter = n)." ;;
+            esac
+        done
+        echo "[traymover] Ground reference for this run: ${z_reference}"
+    fi
+
+    # Keep Nav2's static map and the PCD used by NDT strictly matched by
+    # restoring a validated per-PCD cache or regenerating into /tmp.
+    mkdir -p "${NAV_RUNTIME_DIR}"
 
     set +u
     mkdir -p "${ROS_LOG_DIR_DEFAULT}"
@@ -828,18 +855,80 @@ action_start_nav() {
     # Check before overwriting shared runtime maps or starting hardware. Scope
     # orphan cleanup to our named static publishers in the current ROS domain.
     python3 "${SCRIPT_DIR}/cleanup_static_tf.py" || return 1
-    echo "[traymover] Generating runtime 2D nav map from selected PCD ..."
-    if ! python3 "${NAV_SCRIPTS_DIR}/pcd2pgm.py" \
-            --pcd "${pcd_path}" \
-            --out "${runtime_prefix}" \
-            --z-reference "${z_reference}" \
-            --z-min "${NAV_PGM_Z_MIN}" \
-            --z-max "${NAV_PGM_Z_MAX}" \
-            --min-points "${NAV_PGM_MIN_POINTS}" \
-            --dilate "${NAV_PGM_DILATE}" \
-            --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}" "${map_options[@]}"; then
-        echo "[traymover] pcd2pgm failed. Aborting nav startup."
-        return 1
+    if [ "${map_cache_hit}" = "true" ]; then
+        if ! python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" lookup \
+                --pcd "${pcd_path}" \
+                --cache-dir "${map_cache_dir}" \
+                --profile "${map_profile}" \
+                --runtime-prefix "${runtime_prefix}" \
+                --resolution 0.05 \
+                --z-min "${NAV_PGM_Z_MIN}" \
+                --z-max "${NAV_PGM_Z_MAX}" \
+                --min-points "${NAV_PGM_MIN_POINTS}" \
+                --dilate "${NAV_PGM_DILATE}" \
+                --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}" "${map_options[@]}" >/dev/null; then
+            echo "[traymover] Failed to restore cached 2D map. Aborting nav startup."
+            return 1
+        fi
+        echo "[traymover] Reusing saved 2D map (no regeneration needed): ${map_cache_yaml}"
+    else
+        echo "[traymover] Generating runtime 2D nav map from selected PCD ..."
+        if ! python3 "${NAV_SCRIPTS_DIR}/pcd2pgm.py" \
+                --pcd "${pcd_path}" \
+                --out "${runtime_prefix}" \
+                --meta-out "${runtime_meta_json}" \
+                --z-reference "${z_reference}" \
+                --z-min "${NAV_PGM_Z_MIN}" \
+                --z-max "${NAV_PGM_Z_MAX}" \
+                --min-points "${NAV_PGM_MIN_POINTS}" \
+                --dilate "${NAV_PGM_DILATE}" \
+                --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}" "${map_options[@]}"; then
+            echo "[traymover] pcd2pgm failed. Aborting nav startup."
+            return 1
+        fi
+        if [ ! -f "${runtime_map_yaml}" ]; then
+            echo "[traymover] Expected runtime map YAML missing: ${runtime_map_yaml}"
+            return 1
+        fi
+        local save_cache_opt save_cache="true" saved_info=""
+        while true; do
+            if ! read -r -p "Save this 2D map (with ground-plane angle & metadata) for future reuse? [Y/n]: " save_cache_opt; then
+                echo "[traymover] Input ended. Aborting nav startup."
+                return 1
+            fi
+            case "${save_cache_opt,,}" in
+                y|yes|"") save_cache="true"; break ;;
+                n|no) save_cache="false"; break ;;
+                *) echo "[traymover] Please enter y or n (Enter = y)." ;;
+            esac
+        done
+        if [ "${save_cache}" = "true" ]; then
+            if saved_info="$(python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" save \
+                    --pcd "${pcd_path}" \
+                    --cache-dir "${map_cache_dir}" \
+                    --profile "${map_profile}" \
+                    --runtime-prefix "${runtime_prefix}" \
+                    --z-reference "${z_reference}" \
+                    --meta-in "${runtime_meta_json}" \
+                    --resolution 0.05 \
+                    --z-min "${NAV_PGM_Z_MIN}" \
+                    --z-max "${NAV_PGM_Z_MAX}" \
+                    --min-points "${NAV_PGM_MIN_POINTS}" \
+                    --dilate "${NAV_PGM_DILATE}" \
+                    --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}" "${map_options[@]}")"; then
+                while IFS='=' read -r cache_key cache_val; do
+                    case "${cache_key}" in
+                        cache_yaml) map_cache_yaml="${cache_val}" ;;
+                        summary) map_cache_summary="${cache_val}" ;;
+                    esac
+                done <<< "${saved_info}"
+                echo "[traymover] Saved 2D map cache: ${map_cache_yaml} (${map_cache_summary})"
+            else
+                echo "[traymover] Warning: failed to save 2D map cache; continuing with runtime map."
+            fi
+        else
+            echo "[traymover] Skipped saving 2D map cache; future runs will regenerate from PCD."
+        fi
     fi
     if [ ! -f "${runtime_map_yaml}" ]; then
         echo "[traymover] Expected runtime map YAML missing: ${runtime_map_yaml}"
@@ -1020,10 +1109,12 @@ action_start_nav_lidar_realsense_obstacle() {
     echo "[traymover] Selected: ${pcd_path}"
 
     mkdir -p "${NAV_RUNTIME_DIR}"
-    local runtime_name runtime_prefix runtime_map_yaml
+    local runtime_name runtime_prefix runtime_map_yaml runtime_meta_json
+    local map_cache_dir="${TRAYMOVER_2D_MAP_CACHE_DIR:-${FASTLIO_PCD_DIR}/2d_cache}"
     runtime_name="$(basename "${pcd_path}" .pcd)"
     runtime_prefix="${NAV_RUNTIME_DIR}/${runtime_name}_2d"
     runtime_map_yaml="${runtime_prefix}.yaml"
+    runtime_meta_json="${runtime_prefix}.meta.json"
 
     set +u
     mkdir -p "${ROS_LOG_DIR_DEFAULT}"
@@ -1036,19 +1127,81 @@ action_start_nav_lidar_realsense_obstacle() {
     fi
     set -u
 
-    echo "[traymover] Generating runtime 2D nav map from selected PCD ..."
-    if ! python3 "${NAV_SCRIPTS_DIR}/pcd2pgm.py" \
+    local map_cache_info="" map_cache_yaml="" map_cache_summary=""
+    if map_cache_info="$(python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" lookup \
             --pcd "${pcd_path}" \
-            --out "${runtime_prefix}" \
-            --z-reference absolute \
+            --cache-dir "${map_cache_dir}" \
+            --profile obstacle \
+            --required-z-reference absolute \
+            --runtime-prefix "${runtime_prefix}" \
+            --resolution "${NAV_OBSTACLE_PGM_RESOLUTION}" \
             --z-min "${NAV_OBSTACLE_PGM_Z_MIN}" \
             --z-max "${NAV_OBSTACLE_PGM_Z_MAX}" \
-            --resolution "${NAV_OBSTACLE_PGM_RESOLUTION}" \
             --min-points "${NAV_OBSTACLE_PGM_MIN_POINTS}" \
             --dilate "${NAV_OBSTACLE_PGM_DILATE}" \
-            --min-region-cells "${NAV_OBSTACLE_PGM_MIN_REGION_CELLS}"; then
-        echo "[traymover] pcd2pgm failed. Aborting obstacle nav startup."
-        return 1
+            --min-region-cells "${NAV_OBSTACLE_PGM_MIN_REGION_CELLS}")"; then
+        while IFS='=' read -r cache_key cache_val; do
+            case "${cache_key}" in
+                cache_yaml) map_cache_yaml="${cache_val}" ;;
+                summary) map_cache_summary="${cache_val}" ;;
+            esac
+        done <<< "${map_cache_info}"
+        echo "[traymover] Reusing saved 2D obstacle map (${map_cache_summary}): ${map_cache_yaml}"
+    else
+        echo "[traymover] No saved 2D obstacle map found; generating from selected PCD ..."
+        if ! python3 "${NAV_SCRIPTS_DIR}/pcd2pgm.py" \
+                --pcd "${pcd_path}" \
+                --out "${runtime_prefix}" \
+                --meta-out "${runtime_meta_json}" \
+                --z-reference absolute \
+                --z-min "${NAV_OBSTACLE_PGM_Z_MIN}" \
+                --z-max "${NAV_OBSTACLE_PGM_Z_MAX}" \
+                --resolution "${NAV_OBSTACLE_PGM_RESOLUTION}" \
+                --min-points "${NAV_OBSTACLE_PGM_MIN_POINTS}" \
+                --dilate "${NAV_OBSTACLE_PGM_DILATE}" \
+                --min-region-cells "${NAV_OBSTACLE_PGM_MIN_REGION_CELLS}"; then
+            echo "[traymover] pcd2pgm failed. Aborting obstacle nav startup."
+            return 1
+        fi
+        local save_cache_opt save_cache="true" saved_info=""
+        while true; do
+            if ! read -r -p "Save this 2D obstacle map & metadata for future reuse? [Y/n]: " save_cache_opt; then
+                echo "[traymover] Input ended. Aborting obstacle nav startup."
+                return 1
+            fi
+            case "${save_cache_opt,,}" in
+                y|yes|"") save_cache="true"; break ;;
+                n|no) save_cache="false"; break ;;
+                *) echo "[traymover] Please enter y or n (Enter = y)." ;;
+            esac
+        done
+        if [ "${save_cache}" = "true" ]; then
+            if saved_info="$(python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" save \
+                    --pcd "${pcd_path}" \
+                    --cache-dir "${map_cache_dir}" \
+                    --profile obstacle \
+                    --runtime-prefix "${runtime_prefix}" \
+                    --z-reference absolute \
+                    --meta-in "${runtime_meta_json}" \
+                    --resolution "${NAV_OBSTACLE_PGM_RESOLUTION}" \
+                    --z-min "${NAV_OBSTACLE_PGM_Z_MIN}" \
+                    --z-max "${NAV_OBSTACLE_PGM_Z_MAX}" \
+                    --min-points "${NAV_OBSTACLE_PGM_MIN_POINTS}" \
+                    --dilate "${NAV_OBSTACLE_PGM_DILATE}" \
+                    --min-region-cells "${NAV_OBSTACLE_PGM_MIN_REGION_CELLS}")"; then
+                while IFS='=' read -r cache_key cache_val; do
+                    case "${cache_key}" in
+                        cache_yaml) map_cache_yaml="${cache_val}" ;;
+                        summary) map_cache_summary="${cache_val}" ;;
+                    esac
+                done <<< "${saved_info}"
+                echo "[traymover] Saved 2D obstacle map cache: ${map_cache_yaml} (${map_cache_summary})"
+            else
+                echo "[traymover] Warning: failed to save 2D map cache; continuing with runtime map."
+            fi
+        else
+            echo "[traymover] Skipped saving 2D map cache; future runs will regenerate from PCD."
+        fi
     fi
     if [ ! -f "${runtime_map_yaml}" ]; then
         echo "[traymover] Expected runtime map YAML missing: ${runtime_map_yaml}"
@@ -1253,10 +1406,12 @@ EOF
     echo "[traymover] Selected: ${pcd_path}"
 
     mkdir -p "${NAV_RUNTIME_DIR}"
-    local runtime_name runtime_prefix runtime_map_yaml
+    local runtime_name runtime_prefix runtime_map_yaml runtime_meta_json
+    local map_cache_dir="${TRAYMOVER_2D_MAP_CACHE_DIR:-${FASTLIO_PCD_DIR}/2d_cache}"
     runtime_name="$(basename "${pcd_path}" .pcd)"
     runtime_prefix="${NAV_RUNTIME_DIR}/${runtime_name}_2d"
     runtime_map_yaml="${runtime_prefix}.yaml"
+    runtime_meta_json="${runtime_prefix}.meta.json"
 
     set +u
     mkdir -p "${ROS_LOG_DIR_DEFAULT}"
@@ -1269,17 +1424,78 @@ EOF
     fi
     set -u
 
-    echo "[traymover] Generating runtime 2D nav map from selected PCD ..."
-    if ! python3 "${NAV_SCRIPTS_DIR}/pcd2pgm.py" \
+    local map_cache_info="" map_cache_yaml="" map_cache_summary=""
+    if map_cache_info="$(python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" lookup \
             --pcd "${pcd_path}" \
-            --out "${runtime_prefix}" \
+            --cache-dir "${map_cache_dir}" \
+            --profile standard \
+            --runtime-prefix "${runtime_prefix}" \
+            --resolution 0.05 \
             --z-min "${NAV_PGM_Z_MIN}" \
             --z-max "${NAV_PGM_Z_MAX}" \
             --min-points "${NAV_PGM_MIN_POINTS}" \
             --dilate "${NAV_PGM_DILATE}" \
-            --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}"; then
-        echo "[traymover] pcd2pgm failed. Aborting nav startup."
-        return 1
+            --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}")"; then
+        while IFS='=' read -r cache_key cache_val; do
+            case "${cache_key}" in
+                cache_yaml) map_cache_yaml="${cache_val}" ;;
+                summary) map_cache_summary="${cache_val}" ;;
+            esac
+        done <<< "${map_cache_info}"
+        echo "[traymover] Reusing saved 2D map (${map_cache_summary}): ${map_cache_yaml}"
+    else
+        echo "[traymover] No saved 2D map found; generating from selected PCD ..."
+        if ! python3 "${NAV_SCRIPTS_DIR}/pcd2pgm.py" \
+                --pcd "${pcd_path}" \
+                --out "${runtime_prefix}" \
+                --meta-out "${runtime_meta_json}" \
+                --z-min "${NAV_PGM_Z_MIN}" \
+                --z-max "${NAV_PGM_Z_MAX}" \
+                --min-points "${NAV_PGM_MIN_POINTS}" \
+                --dilate "${NAV_PGM_DILATE}" \
+                --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}"; then
+            echo "[traymover] pcd2pgm failed. Aborting nav startup."
+            return 1
+        fi
+        local save_cache_opt save_cache="true" saved_info=""
+        while true; do
+            if ! read -r -p "Save this 2D map (with ground-plane angle & metadata) for future reuse? [Y/n]: " save_cache_opt; then
+                echo "[traymover] Input ended. Aborting nav startup."
+                return 1
+            fi
+            case "${save_cache_opt,,}" in
+                y|yes|"") save_cache="true"; break ;;
+                n|no) save_cache="false"; break ;;
+                *) echo "[traymover] Please enter y or n (Enter = y)." ;;
+            esac
+        done
+        if [ "${save_cache}" = "true" ]; then
+            if saved_info="$(python3 "${NAV_SCRIPTS_DIR}/map_2d_cache.py" save \
+                    --pcd "${pcd_path}" \
+                    --cache-dir "${map_cache_dir}" \
+                    --profile standard \
+                    --runtime-prefix "${runtime_prefix}" \
+                    --z-reference floor \
+                    --meta-in "${runtime_meta_json}" \
+                    --resolution 0.05 \
+                    --z-min "${NAV_PGM_Z_MIN}" \
+                    --z-max "${NAV_PGM_Z_MAX}" \
+                    --min-points "${NAV_PGM_MIN_POINTS}" \
+                    --dilate "${NAV_PGM_DILATE}" \
+                    --min-region-cells "${NAV_PGM_MIN_REGION_CELLS}")"; then
+                while IFS='=' read -r cache_key cache_val; do
+                    case "${cache_key}" in
+                        cache_yaml) map_cache_yaml="${cache_val}" ;;
+                        summary) map_cache_summary="${cache_val}" ;;
+                    esac
+                done <<< "${saved_info}"
+                echo "[traymover] Saved 2D map cache: ${map_cache_yaml} (${map_cache_summary})"
+            else
+                echo "[traymover] Warning: failed to save 2D map cache; continuing with runtime map."
+            fi
+        else
+            echo "[traymover] Skipped saving 2D map cache; future runs will regenerate from PCD."
+        fi
     fi
     if [ ! -f "${runtime_map_yaml}" ]; then
         echo "[traymover] Expected runtime map YAML missing: ${runtime_map_yaml}"

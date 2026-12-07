@@ -28,7 +28,7 @@ from pcd2pgm import FREE_VAL, OCC_VAL, UNKNOWN_VAL, main as convert_pcd, observe
 
 
 def test_menu_starts_one_guarded_stm32_stack(tmp_path):
-    result, _, hardware = _run_option10_prompt(tmp_path, '1\nn\nn\n\n', option=22)
+    result, _, hardware = _run_option10_prompt(tmp_path, '1\nn\nn\nn\n\n', option=22)
     assert result.returncode == 0, result.stdout + result.stderr
     assert hardware
     commands = (tmp_path / 'hardware').read_text()
@@ -38,6 +38,17 @@ def test_menu_starts_one_guarded_stm32_stack(tmp_path):
     assert 'example_option22_2d.yaml' in commands
     assert '--observed-ground-only' in (tmp_path / 'arguments').read_text()
     assert '22) action_start_nav 22 ;;' in (PKG.parents[1] / 'scripts/traymover.sh').read_text()
+
+
+def test_option22_menu_reuses_persisted_2d_map_on_second_run(tmp_path):
+    result, modes, hardware = _run_option10_prompt(
+        tmp_path, '1\ny\ny\nn\n\n1\nn\n\n', runs=2, option=22)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert hardware
+    assert modes == ['plane']
+    assert 'Reusing saved 2D map' in result.stdout
+    cache_files = list((tmp_path / 'pcd' / '2d_cache').glob('example__option22_2d.*'))
+    assert {f.suffix for f in cache_files} == {'.pgm', '.yaml', '.json'}
 
 
 @pytest.mark.parametrize('bringup_hardware', [True, False])
@@ -114,6 +125,14 @@ def test_chassis_and_controller_have_separate_scoped_transports(monkeypatch, bri
     assert displays['Tracking path']['Topic']['Value'] == '/option22/display_plan'
     assert displays['Navigation status']['Topic']['Value'] == '/option22/navigation_marker'
     assert not displays['LocalPlan']['Enabled']
+    panels = profile['Panels']
+    panel_classes = [p['Class'] for p in panels]
+    estop_idx = panel_classes.index('traymover_robot_safety/EstopPanel')
+    assert panel_classes[estop_idx + 1] == 'traymover_robot_safety/Option22CameraPanel'
+    assert panels[estop_idx + 1]['Topic'] == '/camera/camera/color/image_raw'
+    by_class = {p['Class']: p for p in panels}
+    assert by_class['traymover_robot_safety/Option22LidarPanel']['Topic'] == '/point_cloud_raw'
+    assert by_class['traymover_robot_safety/Option22MapFollowPanel']['Target Frame'] == 'base_link'
 
     config = yaml.safe_load((PKG / 'config' / 'option22_obstacles.yaml').read_text())
     assert config['gate'] == CONFIG

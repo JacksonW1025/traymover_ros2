@@ -11,7 +11,7 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
-def start_realsense(_context):
+def start_realsense(context):
     try:
         realsense_share = get_package_share_directory('realsense2_camera')
     except PackageNotFoundError:
@@ -20,17 +20,24 @@ def start_realsense(_context):
             'Source the RealSense ROS overlay or install ros-humble-realsense2-camera. '
             'Automatic EStop will stay engaged while depth is unavailable.'))]
 
+    launch_configurations = {
+        'enable_depth': 'true',
+        'enable_color': 'false',
+        'depth_module.depth_profile': '640x480x15',
+        'align_depth.enable': 'false',
+        'pointcloud.enable': 'false',
+        'enable_sync': 'false',
+    }
+    enable_color = context.launch_configurations.get('enable_color', 'false').lower() == 'true'
+    if enable_color:
+        launch_configurations['enable_color'] = 'true'
+        launch_configurations['rgb_camera.color_profile'] = context.launch_configurations.get(
+            'color_profile', '640x480x15')
+
     return [GroupAction(
         scoped=True,
         forwarding=False,
-        launch_configurations={
-            'enable_depth': 'true',
-            'enable_color': 'false',
-            'depth_module.depth_profile': '640x480x15',
-            'align_depth.enable': 'false',
-            'pointcloud.enable': 'false',
-            'enable_sync': 'false',
-        },
+        launch_configurations=launch_configurations,
         actions=[
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
@@ -92,6 +99,8 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('start_realsense_driver', default_value='true'),
+        DeclareLaunchArgument('enable_color', default_value='false'),
+        DeclareLaunchArgument('color_profile', default_value='640x480x15'),
         DeclareLaunchArgument(
             'depth_topic',
             default_value='/camera/camera/depth/image_rect_raw'),

@@ -32,7 +32,7 @@ def context_for(description, **overrides):
 
 
 def test_option21_menu_keeps_baseline_and_selects_feedback(tmp_path):
-    result, _, hardware = _run_option10_prompt(tmp_path, '1\nn\nn\n\n', option=21)
+    result, _, hardware = _run_option10_prompt(tmp_path, '1\nn\nn\nn\n\n', option=21)
     assert result.returncode == 0, result.stdout + result.stderr
     assert hardware
     commands = (tmp_path / 'hardware').read_text()
@@ -146,8 +146,8 @@ def test_option21_navigation_and_ndt_tuning(monkeypatch, tmp_path):
 
         baseline = yaml.safe_load((PKG / 'config/localization.yaml').read_text())
         baseline['/**']['ros__parameters'].update(
-            ndt_align_interval_s=0.35, ndt_num_threads=6, ndt_max_iterations=30,
-            map_odom_smoothing=0.45, auto_correction_confirmations=3,
+            ndt_align_interval_s=0.5, ndt_num_threads=4, ndt_max_iterations=30,
+            voxel_leaf_size=0.20, map_odom_smoothing=0.45, auto_correction_confirmations=3,
             auto_correction_max_step_translation=0.10, auto_correction_max_step_rotation=0.08)
         generated_ndt_params = yaml.safe_load(generated_ndt.read_text())
         assert generated_ndt_params == baseline

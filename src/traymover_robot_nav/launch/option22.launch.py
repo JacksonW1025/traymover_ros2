@@ -72,8 +72,43 @@ def navigation_parameters(share, planner, gate):
     return params
 
 
-def rviz_profile(share):
+def rviz_profile(
+    share,
+    color_topic='/camera/camera/color/image_raw',
+    lidar_topic='/point_cloud_raw',
+):
     profile = yaml.safe_load((share / 'rviz' / 'traymover_nav.rviz').read_text())
+    panels = profile.setdefault('Panels', [])
+    camera_panel = {
+        'Class': 'traymover_robot_safety/Option22CameraPanel',
+        'Name': 'RealSense Camera',
+        'Topic': color_topic,
+    }
+    map_follow_panel = {
+        'Class': 'traymover_robot_safety/Option22MapFollowPanel',
+        'Name': 'Map Camera',
+        'Target Frame': 'base_link',
+    }
+    lidar_panel = {
+        'Class': 'traymover_robot_safety/Option22LidarPanel',
+        'Name': 'Live LiDAR PointCloud',
+        'Topic': lidar_topic,
+    }
+    estop_index = next(
+        (i for i, panel in enumerate(panels)
+         if panel.get('Class') == 'traymover_robot_safety/EstopPanel'),
+        len(panels) - 1,
+    )
+    panels.insert(estop_index + 1, camera_panel)
+    panels.extend([map_follow_panel, lidar_panel])
+
+    geometry = profile.setdefault('Window Geometry', {})
+    geometry['Hide Left Dock'] = False
+    geometry['Hide Right Dock'] = True
+    geometry['RealSense Camera'] = {'collapsed': False}
+    geometry['Map Camera'] = {'collapsed': False}
+    geometry['Live LiDAR PointCloud'] = {'collapsed': False}
+
     displays = profile['Visualization Manager']['Displays']
     for display in displays:
         if display.get('Name') == 'GlobalPlan':
@@ -125,6 +160,7 @@ def launch_nodes(context, nav, base):
             SetRemap(src='/traymover_estop/auto_request', dst='/option22/auto_request'),
             include(safety, 'traymover_auto_estop.launch.py',
                     start_realsense_driver=LaunchConfiguration('start_realsense_driver'),
+                    enable_color=LaunchConfiguration('enable_color'),
                     depth_topic=depth_topic, stop_distance_m='0.20', release_distance_m='0.25'),
         ]),
         GroupAction(scoped=True, condition=bringup_hardware,
@@ -165,9 +201,15 @@ def launch_nodes(context, nav, base):
         ]),
     ]
     if IfCondition(LaunchConfiguration('launch_rviz')).evaluate(context):
+        color_topic = LaunchConfiguration('color_topic').perform(context)
+        lidar_topic = LaunchConfiguration('lidar_display_topic').perform(context)
         with NamedTemporaryFile(mode='w', prefix='traymover_option22_', suffix='.rviz',
                                 delete=False) as stream:
-            yaml.safe_dump(rviz_profile(nav), stream, sort_keys=False)
+            yaml.safe_dump(
+                rviz_profile(nav, color_topic=color_topic, lidar_topic=lidar_topic),
+                stream,
+                sort_keys=False,
+            )
         profile = Path(stream.name)
         # On the robot, use the chassis-confirmed EStop state, as in option 21.
         # Without the driver, the gate supplies the state for replay and simulation.
@@ -192,11 +234,14 @@ def generate_launch_description():
         'robot_config': str(base / 'config' / 'stm32_navigation.yaml'),
         'bringup_hardware': 'false', 'launch_rviz': 'false', 'use_sim_time': 'false',
         'start_realsense_driver': 'true',
+        'enable_color': 'true',
         'use_imu': 'true', 'imu_yaw_sign': '',
         'height_boost_enabled': 'false', 'height_boost_min_z': '2.0',
         'auto_correction_enabled': 'true',
         'depth_topic': '/camera/camera/depth/image_rect_raw',
         'camera_info_topic': '/camera/camera/depth/camera_info',
+        'color_topic': '/camera/camera/color/image_raw',
+        'lidar_display_topic': '/point_cloud_raw',
         'wait_before_detour_sec': str(
             yaml.safe_load((nav / 'config' / 'option22_obstacles.yaml').read_text())
             ['planner']['wait_before_detour_sec']),

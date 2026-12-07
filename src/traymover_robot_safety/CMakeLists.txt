@@ -23,6 +23,9 @@ set(CMAKE_AUTOMOC ON)
 set(HDR_FILES
   include/traymover_robot_safety/estop_panel.hpp
   include/traymover_robot_safety/option20_health_panel.hpp
+  include/traymover_robot_safety/option22_camera_panel.hpp
+  include/traymover_robot_safety/option22_lidar_panel.hpp
+  include/traymover_robot_safety/option22_map_follow_panel.hpp
 )
 
 qt5_wrap_cpp(MOC_FILES ${HDR_FILES})
@@ -30,6 +33,9 @@ qt5_wrap_cpp(MOC_FILES ${HDR_FILES})
 add_library(${PROJECT_NAME} SHARED
   src/estop_panel.cpp
   src/option20_health_panel.cpp
+  src/option22_camera_panel.cpp
+  src/option22_lidar_panel.cpp
+  src/option22_map_follow_panel.cpp
   ${HDR_FILES}
   ${MOC_FILES}
 )
@@ -42,6 +48,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 ament_target_dependencies(${PROJECT_NAME}
   rclcpp
   rviz_common
+  sensor_msgs
   std_msgs
   std_srvs
 )
@@ -114,6 +121,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_option20_health_panel test/test_option20_health_panel.cpp)
   target_link_libraries(test_option20_health_panel ${PROJECT_NAME} Qt5::Widgets)
   ament_target_dependencies(test_option20_health_panel rclcpp rviz_common std_msgs)
+  ament_add_gtest(test_option22_rviz_panels test/test_option22_rviz_panels.cpp)
+  target_link_libraries(test_option22_rviz_panels ${PROJECT_NAME} Qt5::Widgets)
+  ament_target_dependencies(test_option22_rviz_panels rclcpp rviz_common sensor_msgs std_msgs)
   ament_add_pytest_test(
     test_safety_config
     test/test_safety_config.py

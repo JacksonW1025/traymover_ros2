@@ -12,6 +12,7 @@ Usage:
 Outputs <out_prefix>.pgm and <out_prefix>.yaml.
 """
 import argparse
+import json
 import os
 import numpy as np
 import open3d as o3d
@@ -300,6 +301,8 @@ def main():
                    help='extra free-space border around mapped extent [m]')
     p.add_argument('--observed-ground-only', action='store_true',
                    help='mark areas without nearby ground returns as unknown')
+    p.add_argument('--meta-out', default=None,
+                   help='optional JSON path for persisting ground-plane and grid metadata')
     args = p.parse_args()
 
     cloud = o3d.io.read_point_cloud(args.pcd)
@@ -309,6 +312,9 @@ def main():
     print(f'loaded {len(pts)} points; z range [{pts[:, 2].min():.2f}, {pts[:, 2].max():.2f}]')
 
     floor_z = None
+    floor_method = None
+    plane = None
+    plane_diagnostics = None
     if args.z_reference == 'floor':
         floor_z, floor_method = estimate_floor_z(
             pts[:, 2],
@@ -329,10 +335,10 @@ def main():
             slab_z_min, slab_z_max = resolve_z_bounds('absolute', args.z_min, args.z_max)
             if not np.isfinite([slab_z_min, slab_z_max]).all():
                 raise ValueError('plane height bounds must be finite')
-            plane, diagnostics = fit_ground_plane(pts)
+            plane, plane_diagnostics = fit_ground_plane(pts)
             heights = height_above_plane(pts, plane)
             print(f'estimated ground plane z={plane[0]:.6f}*x '
-                  f'+ {plane[1]:.6f}*y + {plane[2]:.6f}; {diagnostics}')
+                  f'+ {plane[1]:.6f}*y + {plane[2]:.6f}; {plane_diagnostics}')
         else:
             slab_z_min, slab_z_max = resolve_z_bounds(
                 args.z_reference, args.z_min, args.z_max, floor_z)
@@ -404,6 +410,49 @@ def main():
     }
     with open(yaml_path, 'w') as f:
         yaml.safe_dump(meta, f, default_flow_style=None, sort_keys=False)
+    if args.meta_out:
+        ground_plane_meta = None
+        if plane is not None and plane_diagnostics is not None:
+            ground_plane_meta = {
+                'coefficients': [float(plane[0]), float(plane[1]), float(plane[2])],
+                'tilt_deg': float(plane_diagnostics['tilt_deg']),
+                'slope_x_deg': float(np.rad2deg(np.arctan(plane[0]))),
+                'slope_y_deg': float(np.rad2deg(np.arctan(plane[1]))),
+                'anchor_count': int(plane_diagnostics['anchor_count']),
+                'inlier_count': int(plane_diagnostics['inlier_count']),
+                'conflicting_cells': int(plane_diagnostics['conflicting_cells']),
+            }
+        floor_meta = None
+        if floor_z is not None:
+            floor_meta = {
+                'z_m': float(floor_z),
+                'method': floor_method,
+            }
+        private_meta = {
+            'z_reference': args.z_reference,
+            'floor': floor_meta,
+            'ground_plane': ground_plane_meta,
+            'slab_z_bounds': [float(slab_z_min), float(slab_z_max)],
+            'grid': {
+                'width': int(width),
+                'height': int(height),
+                'resolution': float(res),
+                'origin': [float(x_min), float(y_min), 0.0],
+                'occupied_cells': int(occ_final),
+            },
+            'params': {
+                'resolution': float(res),
+                'z_min': float(args.z_min),
+                'z_max': float(args.z_max),
+                'min_points': int(args.min_points),
+                'dilate': int(args.dilate),
+                'min_region_cells': int(args.min_region_cells),
+                'padding': float(args.padding),
+                'observed_ground_only': bool(args.observed_ground_only),
+            },
+        }
+        with open(args.meta_out, 'w', encoding='utf-8') as f:
+            json.dump(private_meta, f, indent=2, sort_keys=False)
     print(f'wrote {pgm_path} and {yaml_path}')
 
 

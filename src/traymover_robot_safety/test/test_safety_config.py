@@ -88,3 +88,42 @@ def test_auto_estop_and_panel_use_shared_aggregate_interface():
     assert '/traymover_estop/auto_state' in panel_text
     assert 'EStop active: Automatic' in panel_text
     assert 'setUiState(estop_);' in panel_text
+
+
+def test_rviz_plugin_exports_option22_display_panels():
+    plugin_text = (PKG_ROOT / 'plugin_description.xml').read_text(encoding='utf-8')
+    for cls in (
+        'traymover_robot_safety/Option22CameraPanel',
+        'traymover_robot_safety/Option22LidarPanel',
+        'traymover_robot_safety/Option22MapFollowPanel',
+    ):
+        assert cls in plugin_text
+
+
+def test_auto_estop_launch_allows_optional_color_stream(monkeypatch):
+    from launch.actions import GroupAction
+    path = PKG_ROOT / 'launch' / 'traymover_auto_estop.launch.py'
+    spec = importlib.util.spec_from_file_location('auto_estop_color_launch', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, 'get_package_share_directory', lambda _: '/tmp/fake_rs')
+
+    default_ctx = LaunchContext()
+    default_group = module.start_realsense(default_ctx)[0]
+    assert isinstance(default_group, GroupAction)
+    default_cfg = default_group._GroupAction__launch_configurations
+    assert default_cfg['enable_depth'] == 'true'
+    assert default_cfg['enable_color'] == 'false'
+    assert default_cfg['align_depth.enable'] == 'false'
+
+    color_ctx = LaunchContext()
+    color_ctx.launch_configurations['enable_color'] = 'true'
+    color_ctx.launch_configurations['color_profile'] = '640x480x15'
+    color_group = module.start_realsense(color_ctx)[0]
+    color_cfg = color_group._GroupAction__launch_configurations
+    assert color_cfg['enable_depth'] == 'true'
+    assert color_cfg['enable_color'] == 'true'
+    assert color_cfg['rgb_camera.color_profile'] == '640x480x15'
+    assert color_cfg['align_depth.enable'] == 'false'
+    assert color_cfg['pointcloud.enable'] == 'false'
+    assert color_cfg['enable_sync'] == 'false'

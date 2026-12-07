@@ -38,16 +38,23 @@ def _run_option10_prompt(tmp_path, answers, converter_status=0, runs=1, cleanup_
                CONVERTER_STATUS=str(converter_status), CLEANUP_STATUS=str(cleanup_status))
     stubs = r'''
 python3() {
-    printf '%s\n' "$@" >> "$CAPTURE_ARGS"
-    if [[ "$1" == */cleanup_static_tf.py ]]; then return "$CLEANUP_STATUS"; fi
-    if [ "$CONVERTER_STATUS" != 0 ]; then return "$CONVERTER_STATUS"; fi
-    while [ "$#" -gt 0 ]; do
-        if [ "$1" = --out ]; then
-            printf 'image: fixture.pgm\n' > "${2}.yaml"
-            break
-        fi
-        shift
-    done
+    if [[ "$1" == */cleanup_static_tf.py ]]; then
+        printf '%s\n' "$@" >> "$CAPTURE_ARGS"
+        return "$CLEANUP_STATUS"
+    elif [[ "$1" == */pcd2pgm.py ]]; then
+        printf '%s\n' "$@" >> "$CAPTURE_ARGS"
+        if [ "$CONVERTER_STATUS" != 0 ]; then return "$CONVERTER_STATUS"; fi
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = --out ]; then
+                printf 'image: fixture.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n' > "${2}.yaml"
+                printf 'P5\n1 1\n255\n\xfe' > "${2}.pgm"
+                break
+            fi
+            shift
+        done
+    else
+        command python3 "$@"
+    fi
 }
 spawn_in_terminal() { printf '%s\n' "$*" >> "$CAPTURE_HARDWARE"; }
 prompt_auto_estop() { :; }
@@ -72,7 +79,7 @@ sleep() { :; }
     ('invalid\ny', 'plane'),
 ])
 def test_option10_ground_prompt_passes_this_runs_choice(tmp_path, answer, mode):
-    result, modes, hardware = _run_option10_prompt(tmp_path, '1\n' + answer + '\nn\n\n')
+    result, modes, hardware = _run_option10_prompt(tmp_path, '1\n' + answer + '\nn\nn\n\n')
     assert result.returncode == 0, result.stdout + result.stderr
     assert modes == [mode]
     assert hardware
@@ -81,7 +88,7 @@ def test_option10_ground_prompt_passes_this_runs_choice(tmp_path, answer, mode):
 
 
 def test_option10_automatically_starts_logged_navigation(tmp_path):
-    result, _, hardware = _run_option10_prompt(tmp_path, '1\nn\nn\n\n')
+    result, _, hardware = _run_option10_prompt(tmp_path, '1\nn\nn\nn\n\n')
     assert result.returncode == 0, result.stderr
     assert hardware
     commands = (tmp_path / 'hardware').read_text()
@@ -96,7 +103,7 @@ def test_option10_automatically_starts_logged_navigation(tmp_path):
 
 
 def test_option10_repeated_runs_have_separate_log_directories(tmp_path):
-    result, _, _ = _run_option10_prompt(tmp_path, '1\nn\nn\n\n' * 2, runs=2)
+    result, _, _ = _run_option10_prompt(tmp_path, '1\nn\nn\nn\n\n' * 2, runs=2)
     assert result.returncode == 0, result.stderr
     assert len(list((tmp_path / 'nav_logs').glob('*_option10.*'))) == 2
 
@@ -116,9 +123,23 @@ def test_option10_ground_fit_failure_aborts_before_hardware(tmp_path):
 
 
 def test_option10_ground_choice_does_not_leak_into_next_run(tmp_path):
-    result, modes, _ = _run_option10_prompt(tmp_path, '1\ny\nn\n\n1\n\nn\n\n', runs=2)
+    result, modes, _ = _run_option10_prompt(tmp_path, '1\ny\nn\nn\n\n1\n\nn\nn\n\n', runs=2)
     assert result.returncode == 0, result.stdout + result.stderr
     assert modes == ['plane', 'floor']
+
+
+def test_option10_persisted_2d_map_reuses_without_regenerating(tmp_path):
+    # Run 1: PCD 1 -> ground fit yes -> save cache yes -> rviz no -> height boost default
+    # Run 2: PCD 1 -> cache hit skips ground fit, pcd2pgm, and save -> rviz no -> height boost default
+    result, modes, hardware = _run_option10_prompt(tmp_path, '1\ny\ny\nn\n\n1\nn\n\n', runs=2)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert hardware
+    assert modes == ['plane']
+    assert 'Reusing saved 2D map' in result.stdout
+    sessions = sorted((tmp_path / 'nav_logs').glob('*_option10.*'))
+    assert len(sessions) == 2
+    for session in sessions:
+        assert 'z_reference=plane' in (session / 'run_info.txt').read_text()
 
 
 class UniqueKeyLoader(yaml.SafeLoader):

@@ -1,0 +1,6 @@
+image: floor19_repaired.pgm
+resolution: 0.05
+origin: [-46.19231414794922, -33.74325180053711, 0.0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.25

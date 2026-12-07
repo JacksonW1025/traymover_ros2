@@ -44,7 +44,11 @@ python3() {
         printf 'convert'; printf ' %q' "$@"; printf '\n'
         if [ "$CONVERTER_STATUS" != 0 ]; then return "$CONVERTER_STATUS"; fi
         while [ "$#" -gt 0 ]; do
-            if [ "$1" = --out ]; then printf 'image: fixture.pgm\n' > "${2}.yaml"; break; fi
+            if [ "$1" = --out ]; then
+                printf 'image: fixture.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n' > "${2}.yaml"
+                printf 'P5\n1 1\n255\n\xfe' > "${2}.pgm"
+                break
+            fi
             shift
         done
     else
@@ -57,7 +61,7 @@ action_start_estop_keyboard() { printf 'keyboard\n' >> "$CAPTURE"; }
 action_start_auto_estop() { printf 'standalone_auto_estop\n' >> "$CAPTURE"; }
 sleep() { :; }
 '''
-    answers = ['1', ground, 'n']
+    answers = ['1', ground, 'n', 'n']
     if option == 18:
         answers.extend(['y', 'y', '', '', '', '', ''] if auto else ['n'])
     answers.append(height)
