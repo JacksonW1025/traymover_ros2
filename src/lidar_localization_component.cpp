@@ -1,4 +1,5 @@
 #include <lidar_localization/lidar_localization_component.hpp>
+#include <lidar_localization/display_map_filter.hpp>
 #include <lidar_localization/ndt_map_compatibility.hpp>
 #include <lidar_localization/map_downsampling.hpp>
 #include <lidar_localization/weighted_fitness.hpp>
@@ -118,6 +119,7 @@ PCLLocalization::PCLLocalization(const rclcpp::NodeOptions & options)
   declare_parameter("transform_epsilon", 0.01);
   declare_parameter("voxel_leaf_size", 0.2);
   declare_parameter("map_voxel_leaf_size", 0.0);
+  declare_parameter("initial_map_max_height_above_ground", 10.0);
   declare_parameter("scan_max_range", 100.0);
   declare_parameter("scan_min_range", 1.0);
   declare_parameter("far_point_boost_min_range", 0.0);
@@ -275,8 +277,17 @@ CallbackReturn PCLLocalization::on_activate(const rclcpp_lifecycle::State &)
       return CallbackReturn::FAILURE;
     }
     log_cloud_bounds(get_logger(), "NDT target map", *map_cloud_ptr);
+    const auto display_map = lidar_localization::filterDisplayMapAboveGround(
+      *map_cloud_ptr, initial_map_max_height_above_ground_);
+    RCLCPP_INFO(
+      get_logger(),
+      "RViz initial_map filter (%s, max_height=%.2f m, plane=[%.5f, %.5f, %.3f]): "
+      "kept %zu/%zu points (NDT target cloud unchanged)",
+      display_map.method.c_str(), initial_map_max_height_above_ground_,
+      display_map.a, display_map.b, display_map.c,
+      display_map.kept_size, display_map.original_size);
     sensor_msgs::msg::PointCloud2::SharedPtr map_msg_ptr(new sensor_msgs::msg::PointCloud2);
-    pcl::toROSMsg(*map_cloud_ptr, *map_msg_ptr);
+    pcl::toROSMsg(*display_map.cloud, *map_msg_ptr);
     map_msg_ptr->header.frame_id = global_frame_id_;
     initial_map_pub_->publish(*map_msg_ptr);
     RCLCPP_INFO(get_logger(), "Initial Map Published");
@@ -408,7 +419,11 @@ void PCLLocalization::initializeParameters()
   get_parameter("transform_epsilon", transform_epsilon_);
   get_parameter("voxel_leaf_size", voxel_leaf_size_);
   get_parameter("map_voxel_leaf_size", map_voxel_leaf_size_);
+  get_parameter("initial_map_max_height_above_ground", initial_map_max_height_above_ground_);
   RCLCPP_INFO(get_logger(), "map_voxel_leaf_size: %.3f m", map_voxel_leaf_size_);
+  RCLCPP_INFO(
+    get_logger(), "initial_map_max_height_above_ground: %.2f m",
+    initial_map_max_height_above_ground_);
   get_parameter("scan_max_range", scan_max_range_);
   get_parameter("scan_min_range", scan_min_range_);
   get_parameter("far_point_boost_min_range", far_point_boost_min_range_);

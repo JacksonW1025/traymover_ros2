@@ -132,6 +132,7 @@ public:
   double transform_epsilon_;
   double voxel_leaf_size_;
   double map_voxel_leaf_size_{0.0};
+  double initial_map_max_height_above_ground_{10.0};
   bool use_pcd_map_{false};
   std::string map_path_;
   bool set_initial_pose_{false};
