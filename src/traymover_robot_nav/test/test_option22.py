@@ -125,14 +125,24 @@ def test_chassis_and_controller_have_separate_scoped_transports(monkeypatch, bri
     assert displays['Tracking path']['Topic']['Value'] == '/option22/display_plan'
     assert displays['Navigation status']['Topic']['Value'] == '/option22/navigation_marker'
     assert not displays['LocalPlan']['Enabled']
+    assert not displays['TF']['Enabled']
     panels = profile['Panels']
     panel_classes = [p['Class'] for p in panels]
-    estop_idx = panel_classes.index('traymover_robot_safety/EstopPanel')
-    assert panel_classes[estop_idx + 1] == 'traymover_robot_safety/Option22CameraPanel'
-    assert panels[estop_idx + 1]['Topic'] == '/camera/camera/color/image_raw'
+    assert panel_classes == [
+        'traymover_robot_safety/EstopPanel',
+        'traymover_robot_safety/Option22CameraPanel',
+        'traymover_robot_safety/Option22LidarPanel',
+        'traymover_robot_safety/Option22MapFollowPanel',
+    ]
     by_class = {p['Class']: p for p in panels}
+    assert by_class['traymover_robot_safety/Option22CameraPanel']['Topic'] == '/camera/camera/color/image_raw'
+    assert by_class['traymover_robot_safety/Option22CameraPanel']['Rotate 180'] is True
+    assert by_class['traymover_robot_safety/Option22CameraPanel']['Show Status'] is False
     assert by_class['traymover_robot_safety/Option22LidarPanel']['Topic'] == '/point_cloud_raw'
+    assert by_class['traymover_robot_safety/Option22LidarPanel']['Dock Area'] == 'left'
+    assert by_class['traymover_robot_safety/Option22LidarPanel']['Show Status'] is False
     assert by_class['traymover_robot_safety/Option22MapFollowPanel']['Target Frame'] == 'base_link'
+    assert by_class['traymover_robot_safety/Option22MapFollowPanel']['Show Status'] is False
 
     config = yaml.safe_load((PKG / 'config' / 'option22_obstacles.yaml').read_text())
     assert config['gate'] == CONFIG

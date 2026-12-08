@@ -308,7 +308,7 @@ void LidarPointCloudCanvas::paintEvent(QPaintEvent *)
 
   if (points_.empty()) {
     painter.setPen(QColor(154, 165, 177));
-    painter.drawText(rect(), Qt::AlignCenter, "Waiting for live LiDAR point cloud...");
+    painter.drawText(rect(), Qt::AlignCenter, "Waiting for LiDAR...");
     return;
   }
 
@@ -406,6 +406,7 @@ Option22LidarPanel::Option22LidarPanel(QWidget * parent)
 
   status_label_ = new QLabel(QString::fromStdString("Waiting for " + topic_));
   status_label_->setStyleSheet("QLabel { color: #b8c2cc; font-size: 11px; }");
+  status_label_->setVisible(show_status_);
 
   bar->addWidget(btn_3d_);
   bar->addWidget(btn_top_);
@@ -416,6 +417,7 @@ Option22LidarPanel::Option22LidarPanel(QWidget * parent)
   bar->addWidget(btn_reset_);
   bar->addSpacing(10);
   bar->addWidget(status_label_, 1);
+  bar->addStretch(1);
 
   canvas_ = new LidarPointCloudCanvas(this);
   layout->addLayout(bar);
@@ -442,7 +444,7 @@ void Option22LidarPanel::onInitialize()
   }
   node_ = abstraction->get_raw_node();
   subscribeToTopic();
-  QTimer::singleShot(0, this, SLOT(applyDockLayout()));
+  QTimer::singleShot(50, this, SLOT(applyDockLayout()));
 }
 
 void Option22LidarPanel::load(const rviz_common::Config & config)
@@ -455,12 +457,25 @@ void Option22LidarPanel::load(const rviz_common::Config & config)
       subscribeToTopic();
     }
   }
+  QString dock_val;
+  if (config.mapGetString("Dock Area", &dock_val) && !dock_val.trimmed().isEmpty()) {
+    dock_area_ = dock_val.trimmed().toLower().toStdString();
+  }
+  bool show_status_val = show_status_;
+  if (config.mapGetBool("Show Status", &show_status_val)) {
+    show_status_ = show_status_val;
+    if (status_label_) {
+      status_label_->setVisible(show_status_);
+    }
+  }
 }
 
 void Option22LidarPanel::save(rviz_common::Config config) const
 {
   rviz_common::Panel::save(config);
   config.mapSetValue("Topic", QString::fromStdString(topic_));
+  config.mapSetValue("Dock Area", QString::fromStdString(dock_area_));
+  config.mapSetValue("Show Status", show_status_);
 }
 
 void Option22LidarPanel::subscribeToTopic()
@@ -546,6 +561,10 @@ void Option22LidarPanel::refreshDisplay()
     canvas_->setPoints(std::move(points), has_intensity);
   }
 
+  if (!show_status_) {
+    return;
+  }
+
   if (!received) {
     status_label_->setText(QString::fromStdString("Waiting for " + topic_));
   } else if (age_sec > kStaleTimeoutSec) {
@@ -620,10 +639,34 @@ void Option22LidarPanel::applyDockLayout()
   }
   layout_applied_ = true;
 
+  main_win->setCorner(Qt::TopLeftCorner, Qt::LeftDockWidgetArea);
   main_win->setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
   my_dock->setFloating(false);
-  main_win->addDockWidget(Qt::BottomDockWidgetArea, my_dock);
-  main_win->resizeDocks({my_dock}, {280}, Qt::Vertical);
+
+  if (dock_area_ == "bottom") {
+    main_win->addDockWidget(Qt::BottomDockWidgetArea, my_dock);
+    main_win->resizeDocks({my_dock}, {280}, Qt::Vertical);
+    return;
+  }
+
+  QDockWidget * camera_dock = nullptr;
+  for (auto * dock : main_win->findChildren<QDockWidget *>()) {
+    if (dock != my_dock && dock->windowTitle().contains("Camera", Qt::CaseInsensitive) &&
+      !dock->windowTitle().contains("Map", Qt::CaseInsensitive))
+    {
+      camera_dock = dock;
+      break;
+    }
+  }
+
+  main_win->addDockWidget(Qt::LeftDockWidgetArea, my_dock);
+  if (camera_dock && main_win->dockWidgetArea(camera_dock) == Qt::LeftDockWidgetArea) {
+    main_win->splitDockWidget(camera_dock, my_dock, Qt::Vertical);
+    main_win->resizeDocks({camera_dock, my_dock}, {520, 520}, Qt::Horizontal);
+    main_win->resizeDocks({camera_dock, my_dock}, {420, 420}, Qt::Vertical);
+  } else {
+    main_win->resizeDocks({my_dock}, {520}, Qt::Horizontal);
+  }
 }
 
 }  // namespace traymover_robot_safety

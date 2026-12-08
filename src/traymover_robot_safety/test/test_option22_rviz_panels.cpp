@@ -32,6 +32,22 @@ TEST(Option22CameraPanel, ConvertsRgb8AndBgr8AndMono8Safely)
   EXPECT_EQ(rgb_img.pixelColor(0, 0), QColor(10, 20, 30));
   EXPECT_EQ(rgb_img.pixelColor(1, 0), QColor(200, 150, 100));
 
+  sensor_msgs::msg::Image rgb_2x2;
+  rgb_2x2.width = 2;
+  rgb_2x2.height = 2;
+  rgb_2x2.encoding = "rgb8";
+  rgb_2x2.step = 6;
+  rgb_2x2.data = {
+    1, 2, 3, 4, 5, 6,
+    7, 8, 9, 10, 11, 12,
+  };
+  const QImage rot_img = safety::convertRosImageToQImage(rgb_2x2, true);
+  ASSERT_FALSE(rot_img.isNull());
+  EXPECT_EQ(rot_img.pixelColor(0, 0), QColor(10, 11, 12));
+  EXPECT_EQ(rot_img.pixelColor(1, 0), QColor(7, 8, 9));
+  EXPECT_EQ(rot_img.pixelColor(0, 1), QColor(4, 5, 6));
+  EXPECT_EQ(rot_img.pixelColor(1, 1), QColor(1, 2, 3));
+
   sensor_msgs::msg::Image bgr = rgb;
   bgr.encoding = "bgr8";
   const QImage bgr_img = safety::convertRosImageToQImage(bgr);

@@ -132,6 +132,9 @@ def format_summary(meta: dict) -> str:
     floor = meta.get('floor')
     if isinstance(floor, dict) and floor.get('z_m') is not None:
         parts.append(f"floor_z={float(floor['z_m']):.2f} m")
+    manual_edit = meta.get('manual_edit')
+    if isinstance(manual_edit, dict) and manual_edit.get('edited'):
+        parts.append('manually_edited=yes')
     return ', '.join(parts)
 
 

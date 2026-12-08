@@ -48,6 +48,7 @@ private:
   QTimer * follow_timer_{nullptr};
 
   std::string target_frame_{"base_link"};
+  bool show_status_{false};
   bool follow_enabled_{false};
   bool locked_to_target_{false};
   bool layout_applied_{false};

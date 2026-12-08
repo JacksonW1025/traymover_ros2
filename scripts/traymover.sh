@@ -118,6 +118,7 @@ KILL_PATTERNS=(
     'traymover_auto_estop'
     'detour_supervisor.py'
     'option22_obstacle_gate.py'
+    'map_2d_editor_node.py'
     'traymover_robot.py'
     # setuptools launches this console entry point, not the source .py file.
     'lib/turn_on_traymover_robot/traymover_robot_node([[:space:]]|$)'
@@ -1954,6 +1955,126 @@ PY
     echo "[traymover] Option 20 logs: ${run_dir}"
 }
 
+action_edit_2d_map() {
+    local map_cache_dir="${TRAYMOVER_2D_MAP_CACHE_DIR:-${FASTLIO_PCD_DIR}/2d_cache}"
+    local -a yamls=()
+    local -a labels=()
+    local -a pcd_paths=()
+
+    while IFS=$'\t' read -r yaml_path pcd_path label; do
+        [ -n "${yaml_path}" ] || continue
+        yamls+=("${yaml_path}")
+        pcd_paths+=("${pcd_path}")
+        labels+=("${label}")
+    done < <(
+        python3 - "${map_cache_dir}" "${FASTLIO_PCD_DIR}" <<'PY'
+import json
+from pathlib import Path
+import sys
+import yaml
+
+cache_dir = Path(sys.argv[1])
+pcd_dir = Path(sys.argv[2])
+if not cache_dir.is_dir():
+    raise SystemExit(0)
+
+entries = []
+for yml in cache_dir.glob('*.yaml'):
+    if not yml.is_file():
+        continue
+    try:
+        map_meta = yaml.safe_load(yml.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    if not isinstance(map_meta, dict) or 'image' not in map_meta:
+        continue
+    img_ref = Path(str(map_meta['image']))
+    pgm = img_ref if img_ref.is_absolute() else (yml.parent / img_ref)
+    if not pgm.is_file():
+        continue
+
+    meta_path = yml.with_name(f'{yml.stem}.meta.json')
+    meta = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except Exception:
+            meta = {}
+
+    pcd_name = ''
+    if isinstance(meta.get('pcd'), dict):
+        pcd_name = str(meta['pcd'].get('name', ''))
+    pcd_file = pcd_dir / pcd_name if pcd_name else None
+    pcd_str = str(pcd_file) if (pcd_file is not None and pcd_file.is_file()) else ''
+
+    details = []
+    if pcd_name:
+        details.append(f'pcd={pcd_name}')
+    if meta.get('profile'):
+        details.append(f"profile={meta['profile']}")
+    if meta.get('z_reference'):
+        details.append(f"z_ref={meta['z_reference']}")
+    grid = meta.get('grid')
+    if isinstance(grid, dict) and grid.get('width') and grid.get('height'):
+        details.append(f"{grid['width']}x{grid['height']}")
+    manual_edit = meta.get('manual_edit')
+    edited = isinstance(manual_edit, dict) and bool(manual_edit.get('edited'))
+    details.append(f"edited={'yes' if edited else 'no'}")
+
+    label = f"{yml.name}  ({', '.join(details)})" if details else yml.name
+    mtime_ns = max(pgm.stat().st_mtime_ns, yml.stat().st_mtime_ns)
+    entries.append((mtime_ns, yml.name, str(yml), pcd_str, label))
+
+entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+for _, _, yml_str, pcd_str, label in entries:
+    print(f'{yml_str}\t{pcd_str}\t{label}')
+PY
+    )
+
+    if [ ${#yamls[@]} -eq 0 ]; then
+        echo "[traymover] No cached 2D maps found in ${map_cache_dir}."
+        echo "[traymover] Run option 10, 21, or 22 first to generate a cached 2D map from a 3D PCD."
+        return 1
+    fi
+
+    echo "Cached 2D maps in ${map_cache_dir} (newest first):"
+    local i pick
+    for i in "${!yamls[@]}"; do
+        printf '  [%d] %s\n' "$((i + 1))" "${labels[i]}"
+    done
+
+    if ! read -r -p "Pick cached 2D map to edit [1 = newest]: " pick; then
+        echo "[traymover] Input ended. Aborting 2D map editor."
+        return 1
+    fi
+    pick="${pick:-1}"
+    if ! [[ "${pick}" =~ ^[0-9]+$ ]] || [ ${#pick} -gt 5 ]; then
+        echo "[traymover] Invalid map selection."
+        return 1
+    fi
+    pick=$((10#${pick}))
+    if [ "${pick}" -lt 1 ] || [ "${pick}" -gt "${#yamls[@]}" ]; then
+        echo "[traymover] Invalid map selection."
+        return 1
+    fi
+
+    local selected_yaml="${yamls[$((pick - 1))]}"
+    local selected_pcd="${pcd_paths[$((pick - 1))]}"
+    local command
+    printf -v command 'ros2 launch traymover_robot_nav map_editor.launch.py map_yaml:=%q pcd_path:=%q' \
+        "${selected_yaml}" "${selected_pcd}"
+
+    echo "[traymover] Launching RViz2 2D Map Editor for: ${selected_yaml}"
+    if [ -n "${selected_pcd}" ]; then
+        echo "[traymover] Reference 3D PCD available (toggle 'MapPCD' in RViz Displays): ${selected_pcd}"
+    fi
+    echo "[traymover] Controls: Left-drag paint/erase | Middle or Shift+Left drag pan | Wheel zoom | Ctrl+Z undo | Ctrl+S save"
+    echo "[traymover] Saving overwrites this cached 2D map (with automatic .orig.pgm backup) and takes effect on the next navigation launch."
+    spawn_in_terminal "traymover: edit 2D map" "${command}"
+}
+
 # ---- menu -------------------------------------------------------------------
 
 print_menu() {
@@ -1984,6 +2105,7 @@ print_menu() {
  20) Conservative 2D AMCL navigation (3 height bands + LiDAR/IMU odom + depth safety + 3D RViz)
  21) Navigation with STM32 wheel feedback odometry (option 10 + NDT; no FAST-LIO)
  22) STM32 navigation + fixed global route and local obstacle detours
+ 23) Edit cached 2D map in RViz (add/erase black obstacles for path planning)
   q) Quit
 ==============================
 EOF
@@ -2025,6 +2147,7 @@ main() {
             20) action_start_option20 ;;
             21) action_start_nav 21 ;;
             22) action_start_nav 22 ;;
+            23) action_edit_2d_map ;;
             q|Q|quit|exit) echo "Bye."; exit 0 ;;
             "") ;;
             *) echo "Unknown option: ${choice}" ;;

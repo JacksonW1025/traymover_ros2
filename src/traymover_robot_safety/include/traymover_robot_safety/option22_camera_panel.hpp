@@ -21,8 +21,9 @@ namespace traymover_robot_safety
 {
 
 /// Convert a ROS Image message into a standalone Qt RGB/Grayscale QImage.
+/// When rotate_180 is true, rotates the image by 180 degrees (horizontal + vertical flip).
 /// Returns a null QImage if the encoding is unsupported or dimensions/data are invalid.
-QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg);
+QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg, bool rotate_180 = false);
 
 class Option22CameraPanel : public rviz_common::Panel
 {
@@ -54,6 +55,8 @@ private:
   QTimer * refresh_timer_{nullptr};
 
   std::string topic_{"/camera/camera/color/image_raw"};
+  bool rotate_180_{true};
+  bool show_status_{false};
   bool layout_applied_{false};
 
   std::mutex image_mutex_;

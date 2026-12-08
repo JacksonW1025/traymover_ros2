@@ -69,12 +69,14 @@ Option22MapFollowPanel::Option22MapFollowPanel(QWidget * parent)
   status_label_ = new QLabel(
     formatMapFollowStatus(MapFollowMode::FreeView, QString::fromStdString(target_frame_)));
   status_label_->setStyleSheet("QLabel { color: #b8c2cc; font-size: 12px; }");
+  status_label_->setVisible(show_status_);
 
   layout->addWidget(follow_button_);
   layout->addWidget(center_button_);
   layout->addWidget(status_label_, 1);
+  layout->addStretch(1);
   setLayout(layout);
-  setMaximumHeight(46);
+  setMaximumHeight(44);
 
   connect(follow_button_, SIGNAL(toggled(bool)), this, SLOT(onFollowToggled(bool)));
   connect(center_button_, SIGNAL(clicked()), this, SLOT(onCenterNowClicked()));
@@ -87,7 +89,7 @@ Option22MapFollowPanel::Option22MapFollowPanel(QWidget * parent)
 void Option22MapFollowPanel::onInitialize()
 {
   updateStatusUi(MapFollowMode::FreeView);
-  QTimer::singleShot(0, this, SLOT(applyDockLayout()));
+  QTimer::singleShot(20, this, SLOT(applyDockLayout()));
 }
 
 void Option22MapFollowPanel::load(const rviz_common::Config & config)
@@ -97,12 +99,20 @@ void Option22MapFollowPanel::load(const rviz_common::Config & config)
   if (config.mapGetString("Target Frame", &frame_val) && !frame_val.trimmed().isEmpty()) {
     target_frame_ = frame_val.trimmed().toStdString();
   }
+  bool show_status_val = show_status_;
+  if (config.mapGetBool("Show Status", &show_status_val)) {
+    show_status_ = show_status_val;
+    if (status_label_) {
+      status_label_->setVisible(show_status_);
+    }
+  }
 }
 
 void Option22MapFollowPanel::save(rviz_common::Config config) const
 {
   rviz_common::Panel::save(config);
   config.mapSetValue("Target Frame", QString::fromStdString(target_frame_));
+  config.mapSetValue("Show Status", show_status_);
 }
 
 bool Option22MapFollowPanel::lookupTargetInFixedFrame(double & x, double & y, double & z) const
@@ -273,8 +283,11 @@ void Option22MapFollowPanel::applyDockLayout()
 
   main_win->setCorner(Qt::TopLeftCorner, Qt::LeftDockWidgetArea);
   my_dock->setFloating(false);
+  if (!show_status_) {
+    my_dock->setTitleBarWidget(new QWidget(my_dock));
+  }
   main_win->addDockWidget(Qt::TopDockWidgetArea, my_dock);
-  main_win->resizeDocks({my_dock}, {48}, Qt::Vertical);
+  main_win->resizeDocks({my_dock}, {40}, Qt::Vertical);
 }
 
 }  // namespace traymover_robot_safety

@@ -7,6 +7,7 @@
 #include <QMainWindow>
 #include <QPixmap>
 #include <QResizeEvent>
+#include <QStatusBar>
 #include <QVBoxLayout>
 
 #include "pluginlib/class_list_macros.hpp"
@@ -28,7 +29,7 @@ inline std::uint8_t clampByte(int v)
 namespace traymover_robot_safety
 {
 
-QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg)
+QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg, bool rotate_180)
 {
   if (msg.width == 0 || msg.height == 0 || msg.step == 0) {
     return QImage();
@@ -44,18 +45,17 @@ QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg)
   const int step = static_cast<int>(msg.step);
   const auto & enc = msg.encoding;
 
+  QImage out;
   if (enc == "rgb8" || enc == "8UC3") {
     if (msg.step < static_cast<std::uint32_t>(width) * 3U) {
       return QImage();
     }
-    return QImage(msg.data.data(), width, height, step, QImage::Format_RGB888).copy();
-  }
-
-  if (enc == "bgr8") {
+    out = QImage(msg.data.data(), width, height, step, QImage::Format_RGB888).copy();
+  } else if (enc == "bgr8") {
     if (msg.step < static_cast<std::uint32_t>(width) * 3U) {
       return QImage();
     }
-    QImage out(width, height, QImage::Format_RGB888);
+    out = QImage(width, height, QImage::Format_RGB888);
     for (int y = 0; y < height; ++y) {
       const std::uint8_t * src = msg.data.data() + static_cast<std::size_t>(y) * msg.step;
       std::uint8_t * dst = out.scanLine(y);
@@ -65,21 +65,16 @@ QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg)
         dst[3 * x + 2] = src[3 * x + 0];
       }
     }
-    return out;
-  }
-
-  if (enc == "rgba8" || enc == "8UC4") {
+  } else if (enc == "rgba8" || enc == "8UC4") {
     if (msg.step < static_cast<std::uint32_t>(width) * 4U) {
       return QImage();
     }
-    return QImage(msg.data.data(), width, height, step, QImage::Format_RGBA8888).copy();
-  }
-
-  if (enc == "bgra8") {
+    out = QImage(msg.data.data(), width, height, step, QImage::Format_RGBA8888).copy();
+  } else if (enc == "bgra8") {
     if (msg.step < static_cast<std::uint32_t>(width) * 4U) {
       return QImage();
     }
-    QImage out(width, height, QImage::Format_RGBA8888);
+    out = QImage(width, height, QImage::Format_RGBA8888);
     for (int y = 0; y < height; ++y) {
       const std::uint8_t * src = msg.data.data() + static_cast<std::size_t>(y) * msg.step;
       std::uint8_t * dst = out.scanLine(y);
@@ -90,21 +85,16 @@ QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg)
         dst[4 * x + 3] = src[4 * x + 3];
       }
     }
-    return out;
-  }
-
-  if (enc == "mono8" || enc == "8UC1") {
+  } else if (enc == "mono8" || enc == "8UC1") {
     if (msg.step < static_cast<std::uint32_t>(width)) {
       return QImage();
     }
-    return QImage(msg.data.data(), width, height, step, QImage::Format_Grayscale8).copy();
-  }
-
-  if (enc == "yuyv" || enc == "yuv422_yuy2") {
+    out = QImage(msg.data.data(), width, height, step, QImage::Format_Grayscale8).copy();
+  } else if (enc == "yuyv" || enc == "yuv422_yuy2") {
     if (msg.step < static_cast<std::uint32_t>(width) * 2U) {
       return QImage();
     }
-    QImage out(width, height, QImage::Format_RGB888);
+    out = QImage(width, height, QImage::Format_RGB888);
     for (int y = 0; y < height; ++y) {
       const std::uint8_t * src = msg.data.data() + static_cast<std::size_t>(y) * msg.step;
       std::uint8_t * dst = out.scanLine(y);
@@ -124,10 +114,12 @@ QImage convertRosImageToQImage(const sensor_msgs::msg::Image & msg)
         dst[3 * (x + 1) + 2] = clampByte(y1 + b_off);
       }
     }
-    return out;
   }
 
-  return QImage();
+  if (out.isNull()) {
+    return out;
+  }
+  return rotate_180 ? out.mirrored(true, true) : out;
 }
 
 Option22CameraPanel::Option22CameraPanel(QWidget * parent)
@@ -137,9 +129,9 @@ Option22CameraPanel::Option22CameraPanel(QWidget * parent)
   layout->setContentsMargins(4, 4, 4, 4);
   layout->setSpacing(4);
 
-  image_label_ = new QLabel("Waiting for RealSense image...");
+  image_label_ = new QLabel("Waiting for camera...");
   image_label_->setAlignment(Qt::AlignCenter);
-  image_label_->setMinimumSize(240, 160);
+  image_label_->setMinimumSize(280, 180);
   image_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   image_label_->setStyleSheet(
     "QLabel { background-color: #14171c; color: #9aa5b1; border: 1px solid #2d333b; }");
@@ -148,6 +140,7 @@ Option22CameraPanel::Option22CameraPanel(QWidget * parent)
   status_label_ = new QLabel(QString::fromStdString("Topic: " + topic_ + " (waiting)"));
   status_label_->setStyleSheet("QLabel { color: #b8c2cc; font-size: 11px; }");
   status_label_->setWordWrap(true);
+  status_label_->setVisible(show_status_);
   layout->addWidget(status_label_);
 
   setLayout(layout);
@@ -179,12 +172,25 @@ void Option22CameraPanel::load(const rviz_common::Config & config)
       subscribeToTopic();
     }
   }
+  bool rotate_val = rotate_180_;
+  if (config.mapGetBool("Rotate 180", &rotate_val)) {
+    rotate_180_ = rotate_val;
+  }
+  bool show_status_val = show_status_;
+  if (config.mapGetBool("Show Status", &show_status_val)) {
+    show_status_ = show_status_val;
+    if (status_label_) {
+      status_label_->setVisible(show_status_);
+    }
+  }
 }
 
 void Option22CameraPanel::save(rviz_common::Config config) const
 {
   rviz_common::Panel::save(config);
   config.mapSetValue("Topic", QString::fromStdString(topic_));
+  config.mapSetValue("Rotate 180", rotate_180_);
+  config.mapSetValue("Show Status", show_status_);
 }
 
 void Option22CameraPanel::subscribeToTopic()
@@ -209,7 +215,7 @@ void Option22CameraPanel::onImageMessage(const sensor_msgs::msg::Image::SharedPt
   if (!msg) {
     return;
   }
-  QImage image = convertRosImageToQImage(*msg);
+  QImage image = convertRosImageToQImage(*msg, rotate_180_);
   if (image.isNull()) {
     return;
   }
@@ -260,6 +266,10 @@ void Option22CameraPanel::refreshDisplay()
 
   if (new_frame) {
     updateImagePixmap();
+  }
+
+  if (!show_status_) {
+    return;
   }
 
   if (!received) {
@@ -326,22 +336,12 @@ void Option22CameraPanel::applyDockLayout()
   main_win->setCorner(Qt::TopLeftCorner, Qt::LeftDockWidgetArea);
   main_win->setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
 
-  QDockWidget * estop_dock = nullptr;
-  for (auto * dock : main_win->findChildren<QDockWidget *>()) {
-    if (dock != my_dock && dock->windowTitle().contains("EStop", Qt::CaseInsensitive)) {
-      estop_dock = dock;
-      break;
-    }
+  if (!show_status_ && main_win->statusBar()) {
+    main_win->statusBar()->hide();
   }
 
   my_dock->setFloating(false);
-  if (estop_dock && main_win->dockWidgetArea(estop_dock) == Qt::LeftDockWidgetArea) {
-    main_win->addDockWidget(Qt::LeftDockWidgetArea, my_dock);
-    main_win->splitDockWidget(estop_dock, my_dock, Qt::Vertical);
-  } else {
-    main_win->addDockWidget(Qt::LeftDockWidgetArea, my_dock);
-  }
-  main_win->resizeDocks({my_dock}, {220}, Qt::Vertical);
+  main_win->addDockWidget(Qt::LeftDockWidgetArea, my_dock);
 }
 
 }  // namespace traymover_robot_safety

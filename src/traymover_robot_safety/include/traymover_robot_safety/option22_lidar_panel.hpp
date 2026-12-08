@@ -115,6 +115,8 @@ private:
   QTimer * refresh_timer_{nullptr};
 
   std::string topic_{"/point_cloud_raw"};
+  std::string dock_area_{"left"};
+  bool show_status_{false};
   bool layout_applied_{false};
 
   std::mutex cloud_mutex_;

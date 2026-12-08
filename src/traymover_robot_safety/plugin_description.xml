@@ -34,4 +34,18 @@
       UI-only RViz camera follow toggle that locks or releases the map view centered on base_link.
     </description>
   </class>
+  <class name="traymover_robot_safety/MapEditorPanel"
+         type="traymover_robot_safety::MapEditorPanel"
+         base_class_type="rviz_common::Panel">
+    <description>
+      Interactive 2D occupancy map editor controls (add/erase obstacles, brush/line/rect, undo/redo, save).
+    </description>
+  </class>
+  <class name="traymover_robot_safety/MapEditTool"
+         type="traymover_robot_safety::MapEditTool"
+         base_class_type="rviz_common::Tool">
+    <description>
+      RViz viewport mouse tool for painting and erasing 2D map obstacles directly on the map plane.
+    </description>
+  </class>
 </library>

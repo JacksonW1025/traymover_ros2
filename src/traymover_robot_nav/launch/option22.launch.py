@@ -78,36 +78,47 @@ def rviz_profile(
     lidar_topic='/point_cloud_raw',
 ):
     profile = yaml.safe_load((share / 'rviz' / 'traymover_nav.rviz').read_text())
-    panels = profile.setdefault('Panels', [])
-    camera_panel = {
-        'Class': 'traymover_robot_safety/Option22CameraPanel',
-        'Name': 'RealSense Camera',
-        'Topic': color_topic,
+    # Clean presentation layout: EStop/Free controls + camera + live LiDAR
+    # point cloud on the left, full big map on the right with the compact
+    # camera-follow toggle above the map.
+    profile['Panels'] = [
+        {
+            'Class': 'traymover_robot_safety/EstopPanel',
+            'Name': 'Traymover EStop',
+        },
+        {
+            'Class': 'traymover_robot_safety/Option22CameraPanel',
+            'Name': 'RealSense Camera',
+            'Topic': color_topic,
+            'Rotate 180': True,
+            'Show Status': False,
+        },
+        {
+            'Class': 'traymover_robot_safety/Option22LidarPanel',
+            'Name': 'Live LiDAR PointCloud',
+            'Topic': lidar_topic,
+            'Dock Area': 'left',
+            'Show Status': False,
+        },
+        {
+            'Class': 'traymover_robot_safety/Option22MapFollowPanel',
+            'Name': 'Map Camera',
+            'Target Frame': 'base_link',
+            'Show Status': False,
+        },
+    ]
+    profile['Window Geometry'] = {
+        'Height': 900,
+        'Hide Left Dock': False,
+        'Hide Right Dock': True,
+        'Live LiDAR PointCloud': {'collapsed': False},
+        'Map Camera': {'collapsed': False},
+        'RealSense Camera': {'collapsed': False},
+        'Traymover EStop': {'collapsed': False},
+        'Width': 1600,
+        'X': 0,
+        'Y': 0,
     }
-    map_follow_panel = {
-        'Class': 'traymover_robot_safety/Option22MapFollowPanel',
-        'Name': 'Map Camera',
-        'Target Frame': 'base_link',
-    }
-    lidar_panel = {
-        'Class': 'traymover_robot_safety/Option22LidarPanel',
-        'Name': 'Live LiDAR PointCloud',
-        'Topic': lidar_topic,
-    }
-    estop_index = next(
-        (i for i, panel in enumerate(panels)
-         if panel.get('Class') == 'traymover_robot_safety/EstopPanel'),
-        len(panels) - 1,
-    )
-    panels.insert(estop_index + 1, camera_panel)
-    panels.extend([map_follow_panel, lidar_panel])
-
-    geometry = profile.setdefault('Window Geometry', {})
-    geometry['Hide Left Dock'] = False
-    geometry['Hide Right Dock'] = True
-    geometry['RealSense Camera'] = {'collapsed': False}
-    geometry['Map Camera'] = {'collapsed': False}
-    geometry['Live LiDAR PointCloud'] = {'collapsed': False}
 
     displays = profile['Visualization Manager']['Displays']
     for display in displays:
@@ -115,7 +126,7 @@ def rviz_profile(
             display['Name'] = 'Tracking path'
             display['Topic'].update({
                 'Value': '/option22/display_plan', 'Durability Policy': 'Transient Local'})
-        elif display.get('Name') == 'LocalPlan':
+        elif display.get('Name') in ('LocalPlan', 'TF'):
             display['Enabled'] = display['Value'] = False
     displays.append({
         'Class': 'rviz_default_plugins/Marker',
